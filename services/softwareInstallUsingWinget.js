@@ -129,7 +129,7 @@ function checkPhysicalInstallationFallback(softwareName) {
         // Generic check for standard apps
         const genericPaths = [
             `C:\\Program Files\\${softwareName}`,
-            `C:\\Program Files\\${softwareName.replace(/\s+/g, '')}`,
+            `C:\\Program Files\\${softwareName.replace(/\\s+/g, '')}`,
             path.join(process.env.PUBLIC || 'C:\\Users\\Public', 'Desktop', `${softwareName}.lnk`)
         ];
         for (const gp of genericPaths) {
@@ -187,13 +187,119 @@ async function isSoftwareInstalled(wingetId, softwareName) {
     }
 }
 
-async function installViaWingetTask(software_name, softwareId, length, source, shouldUpdateSource = false) {
+// ==========================
+// Robust Argument & Execution Helpers
+// ==========================
+
+function resolveInstallArguments(installerType, silentArgs, setupLogPath) {
+    const type = (installerType || 'custom_exe').toLowerCase();
+
+    // 1. If silentArgs is a string that might be JSON
+    if (typeof silentArgs === 'string' && silentArgs.trim().length > 0) {
+        try {
+            const parsed = JSON.parse(silentArgs);
+            if (parsed && typeof parsed === 'object') {
+                silentArgs = parsed;
+            } else {
+                return silentArgs.trim();
+            }
+        } catch {
+            return silentArgs.trim();
+        }
+    }
+
+    // 2. If silentArgs is a structured object
+    if (silentArgs && typeof silentArgs === 'object' && !Array.isArray(silentArgs)) {
+        if (silentArgs.raw_override) {
+            return String(silentArgs.raw_override);
+        }
+        let parts = [];
+        if (Array.isArray(silentArgs.switches)) {
+            parts.push(...silentArgs.switches);
+        }
+        if (silentArgs.parameters && typeof silentArgs.parameters === 'object') {
+            for (const [k, v] of Object.entries(silentArgs.parameters)) {
+                if (type === 'msi') {
+                    parts.push(`${k}="${v}"`);
+                } else {
+                    parts.push(`/${k}="${v}"`);
+                }
+            }
+        }
+        if (parts.length > 0) {
+            return parts.join(' ');
+        }
+    }
+
+    // 3. Fallback defaults by installer type
+    switch (type) {
+        case 'inno':
+            return `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-${setupLogPath ? ` /LOG="${setupLogPath}"` : ''}`;
+        case 'nsis':
+            return '/S';
+        case 'msi':
+            return '/qn /norestart ALLUSERS=1';
+        case 'winget':
+            return '--silent --accept-source-agreements --accept-package-agreements --force --disable-interactivity --scope machine';
+        default:
+            return '';
+    }
+}
+
+async function waitForTaskCompletion(statusPath, taskName, timeoutSeconds = 600, logPath = null) {
+    const startTime = Date.now();
+    const maxWaitMs = Math.max(30, timeoutSeconds) * 1000;
+    const pollIntervalMs = 2000;
+
+    while (Date.now() - startTime < maxWaitMs) {
+        if (fs.existsSync(statusPath)) {
+            try {
+                const raw = fs.readFileSync(statusPath, 'utf8');
+                const parsed = JSON.parse(raw);
+                if (parsed && parsed.completed === true) {
+                    return parsed;
+                }
+            } catch {
+                // file may be momentarily locked during write
+            }
+        }
+        await new Promise(resolve => setTimeout(resolve, pollIntervalMs));
+    }
+
+    console.warn(`[SoftwareInstall] Task ${taskName} timed out after ${timeoutSeconds}s. Terminating scheduled task.`);
+    try {
+        execSync(`schtasks /End /TN "${taskName}"`, { stdio: "ignore" });
+    } catch {}
+
+    let logPreview = '';
+    if (logPath && fs.existsSync(logPath)) {
+        try {
+            logPreview = fs.readFileSync(logPath, 'utf8').slice(-1000);
+        } catch {}
+    }
+
+    return {
+        completed: false,
+        isSuccessful: false,
+        exitCode: -1,
+        timedOut: true,
+        logPreview
+    };
+}
+
+// ==========================
+// installViaWingetTask()
+// ==========================
+async function installViaWingetTask(software_name, softwareId, length = 1, source = "winget", shouldUpdateSource = false, softwareData = {}) {
     const tempDir = os.tmpdir();
-    const scriptPath = path.join(tempDir, `${softwareId}-winget-install.ps1`);
-    const logPath = path.join(tempDir, `${softwareId}-winget-install.log`);
-    const taskName = `WingetInstall_${softwareId}_${Date.now()}`;
+    const safeId = String(softwareId).replace(/[^a-zA-Z0-9._-]/g, "_");
+    const effectiveSource = source ? source : "winget";
+    const scriptPath = path.join(tempDir, `${safeId}-winget-install.ps1`);
+    const logPath = path.join(tempDir, `${safeId}-winget-install.log`);
+    const statusPath = path.join(tempDir, `${safeId}-winget-status.json`);
+    const taskName = `WingetInstall_${safeId}_${Date.now()}`;
     const startTime = getFutureTime(2);
-    const effectiveSource = source ? source : "winget";  // default fallback
+    const timeoutSeconds = softwareData.timeout_seconds ? Number(softwareData.timeout_seconds) : 600;
 
     const sourceUpdateBlock = shouldUpdateSource
         ? `
@@ -205,76 +311,65 @@ async function installViaWingetTask(software_name, softwareId, length, source, s
             }`
         : "";
 
-    // Create PowerShell script (silent install with logging)
     const psContent = `
         Start-Transcript -Path "${logPath}" -Append
+        $exitCode = 1
         try {${sourceUpdateBlock}
             winget install --id ${softwareId} --source ${effectiveSource} --silent --accept-source-agreements --accept-package-agreements --force --disable-interactivity --scope machine
+            $exitCode = if ($null -eq $LASTEXITCODE) { 0 } else { $LASTEXITCODE }
         } catch {
             Write-Host "Error installing ${softwareId}: $($_.Exception.Message)"
+            $exitCode = 9999
         }
-        Write-Host "WingetExitCode=$LASTEXITCODE"
+        Write-Host "WingetExitCode=$exitCode"
         Stop-Transcript
+
+        $isSuccess = ($exitCode -eq 0 -or $exitCode -eq 3010)
+        try {
+            @{
+                completed = $true
+                isSuccessful = $isSuccess
+                exitCode = $exitCode
+            } | ConvertTo-Json | Set-Content -Path "${statusPath.replace(/\\/g, "\\\\")}" -Force
+        } catch {}
     `;
     fs.writeFileSync(scriptPath, psContent);
 
-    console.log(`PowerShell script: ${scriptPath}`);
-    console.log(`Log file will be: ${logPath}`);
-    console.log(`Task name: ${taskName} scheduled for: ${startTime}`);
+    console.log(`[SoftwareInstall] PowerShell script: ${scriptPath}`);
+    console.log(`[SoftwareInstall] Log file will be: ${logPath}`);
+    console.log(`[SoftwareInstall] Task name: ${taskName} scheduled for: ${startTime}`);
 
     const escapedScriptPath = scriptPath.replace(/\\/g, "\\\\");
     try {
-        // create scheduled task (run hidden as SYSTEM)
         const taskCmd = `schtasks /Create /TN "${taskName}" /TR "powershell.exe -WindowStyle Hidden -ExecutionPolicy Bypass -File \\"${escapedScriptPath}\\"" /SC ONCE /ST ${startTime} /RL HIGHEST /RU "%USERNAME%" /F`;
         execSync(taskCmd);
-        console.log(`✅ ${softwareId} installation scheduled silently via Winget.`);
+        try { execSync(`schtasks /Run /TN "${taskName}"`); } catch {}
+        console.log(`[SoftwareInstall] ${softwareId} installation task scheduled and triggered silently via Winget.`);
 
-        // cleanup + history logic
-        setTimeout(async () => {
-            console.log(`\n🧹 Running cleanup for ${softwareId}...`);
-            let isSuccessful = false;
+        // Await completion via status file or timeout
+        const result = await waitForTaskCompletion(statusPath, taskName, timeoutSeconds, logPath);
+        const isSuccessful = result.isSuccessful === true;
 
-            try {
-                const logText = fs.readFileSync(logPath, "utf8");
-                console.log(`Log Preview:\n${logText.slice(-1000)}`);
+        console.log(`[SoftwareInstall] Winget result for ${softwareId}: isSuccessful=${isSuccessful} exitCode=${result.exitCode}`);
 
-                // Winget success detection
-                if (/WingetExitCode=0/.test(logText) || /Successfully installed/i.test(logText) || /installed successfully/i.test(logText)) {
-                    isSuccessful = true;
-                    console.log(`✅ ${softwareId} installed successfully.`);
-                } else {
-                    console.log(`⚠️ Could not confirm installation success for ${softwareId}.`);
-                }
-            } catch {
-                console.log("⚠️ No log available.");
-            }
+        try {
+            await axios.post(`${BACKEND_BASE_URL}/api/softwares/addHistory`, {
+                serial_number: await getSerialNumber(),
+                software_name: software_name,
+                isSuccessful
+            });
+            console.log(`[SoftwareInstall] History created for ${softwareId}: ${isSuccessful}`);
+        } catch (err) {
+            console.error("[SoftwareInstall] Error creating history:", err.message);
+        }
 
-            // create backend history entry
-            try {
-                await axios.post(`${BACKEND_BASE_URL}/api/softwares/addHistory`, {
-                    serial_number: await getSerialNumber(),
-                    software_name: software_name,
-                    isSuccessful
-                });
-                console.log(`📘 History created for ${softwareId}: ${isSuccessful}`);
-            } catch (err) {
-                console.error("Error creating history:", err.message);
-            }
-
-            // cleanup temp + task
-            try {
-                execSync(`schtasks /Delete /TN "${taskName}" /F`);
-                console.log(`🗑 Deleted task: ${taskName}`);
-            } catch (err) {
-                console.log(`⚠️ Could not delete task: ${err.message}`);
-            }
-
-            try { fs.unlinkSync(scriptPath); } catch { }
-            try { fs.unlinkSync(logPath); } catch { }
-        }, 150000 * length); // cleanup after 2.5 minutes per software
+        try { execSync(`schtasks /Delete /TN "${taskName}" /F`, { stdio: "ignore" }); } catch {}
+        try { fs.unlinkSync(scriptPath); } catch {}
+        try { fs.unlinkSync(statusPath); } catch {}
+        try { fs.unlinkSync(logPath); } catch {}
 
     } catch (error) {
-        console.error(`❌ Scheduled task failed: ${error.message}`);
+        console.error(`[SoftwareInstall] Scheduled task failed: ${error.message}`);
         try {
             await axios.post(`${BACKEND_BASE_URL}/api/softwares/addHistory`, {
                 serial_number: await getSerialNumber(),
@@ -282,27 +377,26 @@ async function installViaWingetTask(software_name, softwareId, length, source, s
                 isSuccessful: false
             });
         } catch (err) {
-            console.error("Error creating history for failed task:", err.message);
+            console.error("[SoftwareInstall] Error creating history for failed task:", err.message);
         }
     }
 }
 
 // ==========================
 // installScriptFileViaTask()
-// Installs a bash/batch/script file the same way winget packages are installed:
-// downloads the file and runs it silently via a hidden, elevated scheduled task.
 // ==========================
-async function installScriptFileViaTask(software_name, scriptInfo, length) {
+async function installScriptFileViaTask(software_name, scriptInfo, length = 1, softwareData = {}) {
     const { url, ext } = scriptInfo;
     const tempDir = os.tmpdir();
     const safeName = String(software_name).replace(/[^a-zA-Z0-9._-]/g, "_");
     const downloadPath = path.join(tempDir, `${safeName}-script${ext}`);
     const scriptPath = path.join(tempDir, `${safeName}-script-install.ps1`);
     const logPath = path.join(tempDir, `${safeName}-script-install.log`);
+    const statusPath = path.join(tempDir, `${safeName}-script-status.json`);
     const taskName = `ScriptInstall_${safeName}_${Date.now()}`;
     const startTime = getFutureTime(2);
+    const timeoutSeconds = softwareData.timeout_seconds ? Number(softwareData.timeout_seconds) : 600;
 
-    // Pick how the downloaded file is executed based on its extension
     let runLine;
     switch (ext.toLowerCase()) {
         case ".ps1":
@@ -318,9 +412,9 @@ async function installScriptFileViaTask(software_name, scriptInfo, length) {
             break;
     }
 
-    // Create PowerShell wrapper: download the script, run it silently, log the result
     const psContent = `
         Start-Transcript -Path "${logPath}" -Append
+        $exitCode = 1
         try {
             $scriptUrl = "${url}"
             $localPath = "${downloadPath.replace(/\\/g, "\\\\")}"
@@ -329,77 +423,63 @@ async function installScriptFileViaTask(software_name, scriptInfo, length) {
             Invoke-WebRequest -Uri $scriptUrl -OutFile $localPath -UseBasicParsing
             Write-Host "Running script $localPath"
             ${runLine}
-            if ($LASTEXITCODE -eq 0 -or $null -eq $LASTEXITCODE) {
+            $exitCode = if ($null -eq $LASTEXITCODE) { 0 } else { $LASTEXITCODE }
+            if ($exitCode -eq 0) {
                 Write-Host "SCRIPT_INSTALL_SUCCESS"
             } else {
-                Write-Host "SCRIPT_INSTALL_FAILED exit $LASTEXITCODE"
+                Write-Host "SCRIPT_INSTALL_FAILED exit $exitCode"
             }
         } catch {
             Write-Host "Error running script for ${safeName}: $($_.Exception.Message)"
+            $exitCode = 9999
         } finally {
             try { Remove-Item -Path $localPath -Force -ErrorAction SilentlyContinue } catch {}
             Stop-Transcript
+            $isSuccess = ($exitCode -eq 0)
+            try {
+                @{
+                    completed = $true
+                    isSuccessful = $isSuccess
+                    exitCode = $exitCode
+                } | ConvertTo-Json | Set-Content -Path "${statusPath.replace(/\\/g, "\\\\")}" -Force
+            } catch {}
         }
     `;
     fs.writeFileSync(scriptPath, psContent);
 
-    console.log(`PowerShell script: ${scriptPath}`);
-    console.log(`Log file will be: ${logPath}`);
-    console.log(`Task name: ${taskName} scheduled for: ${startTime}`);
+    console.log(`[SoftwareInstall] PowerShell script: ${scriptPath}`);
+    console.log(`[SoftwareInstall] Log file will be: ${logPath}`);
+    console.log(`[SoftwareInstall] Task name: ${taskName} scheduled for: ${startTime}`);
 
     const escapedScriptPath = scriptPath.replace(/\\/g, "\\\\");
     try {
-        // create scheduled task (run hidden, elevated)
         const taskCmd = `schtasks /Create /TN "${taskName}" /TR "powershell.exe -WindowStyle Hidden -ExecutionPolicy Bypass -File \\"${escapedScriptPath}\\"" /SC ONCE /ST ${startTime} /RL HIGHEST /RU "%USERNAME%" /F`;
         execSync(taskCmd);
-        console.log(`✅ ${safeName} script install scheduled silently.`);
+        try { execSync(`schtasks /Run /TN "${taskName}"`); } catch {}
+        console.log(`[SoftwareInstall] ${safeName} script install scheduled silently.`);
 
-        // cleanup + history logic
-        setTimeout(async () => {
-            console.log(`\n🧹 Running cleanup for ${safeName}...`);
-            let isSuccessful = false;
+        const result = await waitForTaskCompletion(statusPath, taskName, timeoutSeconds, logPath);
+        const isSuccessful = result.isSuccessful === true;
 
-            try {
-                const logText = fs.readFileSync(logPath, "utf8");
-                console.log(`Log Preview:\n${logText.slice(-1000)}`);
+        try {
+            await axios.post(`${BACKEND_BASE_URL}/api/softwares/addHistory`, {
+                serial_number: await getSerialNumber(),
+                software_name: software_name,
+                isSuccessful
+            });
+            console.log(`[SoftwareInstall] History created for ${safeName}: ${isSuccessful}`);
+        } catch (err) {
+            console.error("[SoftwareInstall] Error creating history:", err.message);
+        }
 
-                if (/SCRIPT_INSTALL_SUCCESS/i.test(logText)) {
-                    isSuccessful = true;
-                    console.log(`✅ ${safeName} script ran successfully.`);
-                } else {
-                    console.log(`⚠️ Could not confirm script success for ${safeName}.`);
-                }
-            } catch {
-                console.log("⚠️ No log available.");
-            }
-
-            // create backend history entry
-            try {
-                await axios.post(`${BACKEND_BASE_URL}/api/softwares/addHistory`, {
-                    serial_number: await getSerialNumber(),
-                    software_name: software_name,
-                    isSuccessful
-                });
-                console.log(`📘 History created for ${safeName}: ${isSuccessful}`);
-            } catch (err) {
-                console.error("Error creating history:", err.message);
-            }
-
-            // cleanup temp + task
-            try {
-                execSync(`schtasks /Delete /TN "${taskName}" /F`);
-                console.log(`🗑 Deleted task: ${taskName}`);
-            } catch (err) {
-                console.log(`⚠️ Could not delete task: ${err.message}`);
-            }
-
-            try { fs.unlinkSync(scriptPath); } catch { }
-            try { fs.unlinkSync(logPath); } catch { }
-            try { fs.unlinkSync(downloadPath); } catch { }
-        }, 5 * 60 * 1000 * length); // cleanup after 5 minutes per item
+        try { execSync(`schtasks /Delete /TN "${taskName}" /F`, { stdio: "ignore" }); } catch {}
+        try { fs.unlinkSync(scriptPath); } catch {}
+        try { fs.unlinkSync(statusPath); } catch {}
+        try { fs.unlinkSync(logPath); } catch {}
+        try { fs.unlinkSync(downloadPath); } catch {}
 
     } catch (error) {
-        console.error(`❌ Scheduled task failed: ${error.message}`);
+        console.error(`[SoftwareInstall] Scheduled task failed: ${error.message}`);
         try {
             await axios.post(`${BACKEND_BASE_URL}/api/softwares/addHistory`, {
                 serial_number: await getSerialNumber(),
@@ -407,7 +487,7 @@ async function installScriptFileViaTask(software_name, scriptInfo, length) {
                 isSuccessful: false
             });
         } catch (err) {
-            console.error("Error creating history for failed task:", err.message);
+            console.error("[SoftwareInstall] Error creating history for failed task:", err.message);
         }
     }
 }
@@ -416,8 +496,6 @@ async function installScriptFileViaTask(software_name, scriptInfo, length) {
 // supporting helpers
 // ==========================
 
-// Detect whether a server software item is a script/bash file rather than a winget package.
-// Returns { url, ext } when it is a script, otherwise null.
 function getScriptInfo(software) {
     const url =
         software.file_url ||
@@ -442,22 +520,30 @@ function getFutureTime(minutesAhead = 3) {
     return `${hours}:${minutes}`;
 }
 
-// Example scheduler (if needed)
+// Scheduled job (if needed)
 schedule.schedule("0 5 * * *", async () => {
-    console.log("Running Winget install scheduler...");
+    console.log("[SoftwareInstall] Running scheduled install worker...");
     try {
         const resp = await axios.get(`${BACKEND_BASE_URL}/api/softwares/notInstalled?serial_number=${await getSerialNumber()}`);
-        const ids = resp.data.softwareName || [];
-        let hasUpdatedSource = false;
-        for (const id of ids) {
-            if (typeof id === "string") {
-                const shouldUpdate = !hasUpdatedSource;
-                if (shouldUpdate) hasUpdatedSource = true;
-                await installViaWingetTask(id, id, ids.length, "winget", shouldUpdate);
+        const items = resp.data || [];
+        if (Array.isArray(items)) {
+            let hasUpdatedSource = false;
+            for (const item of items) {
+                if (typeof item === 'string') {
+                    await installViaWingetTask(item, item, items.length);
+                } else if (item && item.winget_id) {
+                    if (item.source === 'rms-repository') {
+                        await installFromRmsRepository(item.software_name, item.winget_id, items.length, item.isPortable, null, item);
+                    } else {
+                        const shouldUpdate = !hasUpdatedSource;
+                        if (shouldUpdate) hasUpdatedSource = true;
+                        await installViaWingetTask(item.software_name, item.winget_id, items.length, item.source, shouldUpdate, item);
+                    }
+                }
             }
         }
     } catch (err) {
-        console.error("Error fetching or installing:", err.message);
+        console.error("[SoftwareInstall] Error fetching or installing:", err.message);
     }
 }, {
     scheduled: false,
@@ -465,37 +551,59 @@ schedule.schedule("0 5 * * *", async () => {
 });
 
 async function attemptWingetHardFix() {
-    console.log("🔧 Attempting Winget hard fix...");
+    console.log("[SoftwareInstall] Attempting Winget hard fix...");
 
     try {
         execSync(`powershell.exe -Command "winget source reset --force"`, { stdio: "ignore" });
-        console.log("✅ Winget source reset completed.");
+        console.log("[SoftwareInstall] Winget source reset completed.");
     } catch {
-        console.log("⚠️ Winget reset failed or not needed. Continuing normally...");
+        console.log("[SoftwareInstall] Winget reset failed or not needed. Continuing normally...");
     }
 
     try {
         execSync(`powershell.exe -Command "winget source add msstore"`, { stdio: "ignore" });
-        console.log("✅ Ensured msstore source exists.");
+        console.log("[SoftwareInstall] Ensured msstore source exists.");
     } catch {
-        console.log("⚠️ Could not add msstore source. Continuing...");
+        console.log("[SoftwareInstall] Could not add msstore source. Continuing...");
     }
 
-    console.log("🚀 Startup continues normally.");
+    console.log("[SoftwareInstall] Startup continues normally.");
 }
 
-async function installFromRmsRepository(software_name, filename, length = 1, isPortable = false, customArgs = null) {
-    // Ensure trusted certificate is present before downloading and executing installer
+// ==========================
+// installFromRmsRepository()
+// ==========================
+async function installFromRmsRepository(software_name, filename, length = 1, isPortable = false, customArgs = null, softwareData = {}) {
     await ensureCertificateInstalled();
 
     const tempDir = os.tmpdir();
     const installerPath = path.join(tempDir, filename);
-    const scriptPath = path.join(tempDir, `${software_name}-rms-install.ps1`);
-    const logPath = path.join(tempDir, `${software_name}-rms-install.log`);
-    const taskName = `RMSInstall_${software_name.replace(/\s+/g, '_')}_${Date.now()}`;
+    const safeName = software_name.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const scriptPath = path.join(tempDir, `${safeName}-rms-install.ps1`);
+    const logPath = path.join(tempDir, `${safeName}-rms-install.log`);
+    const statusPath = path.join(tempDir, `${safeName}-rms-status.json`);
+    const taskName = `RMSInstall_${safeName}_${Date.now()}`;
+
+    // Extract configurations with backward-compatible defaults
+    const installerType = (softwareData.installer_type || (
+        ((software_name && (software_name.toLowerCase().includes('inno') || software_name.toLowerCase().includes('aitutor'))) ||
+         (filename && (filename.toLowerCase().includes('inno') || filename.toLowerCase().includes('aitutor'))))
+            ? 'inno'
+            : (filename.toLowerCase().endsWith('.msi') ? 'msi' : 'custom_exe')
+    )).toLowerCase();
+
+    const silentArgs = customArgs || softwareData.silent_args || null;
+    const timeoutSeconds = softwareData.timeout_seconds ? Number(softwareData.timeout_seconds) : 600;
+    const runAs = (softwareData.run_as || 'system').toLowerCase();
+    const elevation = (softwareData.elevation || 'highest').toUpperCase();
+    const processNameToWait = softwareData.process_name_to_wait || '';
+    const successExitCodes = softwareData.success_exit_codes || '0,3010';
+    const preInstallScript = softwareData.pre_install_script || '';
+    const postInstallScript = softwareData.post_install_script || '';
+    const customInstallScript = softwareData.custom_install_script || '';
 
     try {
-        console.log(`[SoftwareInstall] Downloading ${software_name} from RMS repository...`);
+        console.log(`[SoftwareInstall] Downloading ${software_name} (${filename}) from RMS repository...`);
         const response = await axios({
             method: 'get',
             url: `${BACKEND_BASE_URL}/softwares/${encodeURIComponent(filename)}`,
@@ -512,24 +620,18 @@ async function installFromRmsRepository(software_name, filename, length = 1, isP
 
         console.log(`[SoftwareInstall] [SUCCESS] Downloaded ${filename} to ${installerPath}`);
 
-        // PowerShell script logic depending on whether it's runnable or installable
-        let psContent = '';
+        // Handle Portable software
         if (isPortable) {
-            // Portable: Move to a permanent location and create a shortcut
             const destFolder = `C:\\Program Files\\${software_name.replace(/\\s+/g, '')}`;
-            psContent = `
+            const psContent = `
                 Start-Transcript -Path "${logPath}" -Append
                 try {
-                    # Create directory if it doesn't exist
                     if (!(Test-Path -Path "${destFolder}")) {
                         New-Item -ItemType Directory -Force -Path "${destFolder}"
                     }
-                    
-                    # Move the executable there
                     $destPath = "${destFolder}\\${filename}"
                     Move-Item -Path "${installerPath}" -Destination $destPath -Force
                     
-                    # Create Desktop Shortcut
                     $WshShell = New-Object -comObject WScript.Shell
                     $Shortcut = $WshShell.CreateShortcut("$env:Public\\Desktop\\${software_name}.lnk")
                     $Shortcut.TargetPath = $destPath
@@ -537,86 +639,172 @@ async function installFromRmsRepository(software_name, filename, length = 1, isP
                     
                     Write-Host "Portable setup completed for ${software_name}"
                     Write-Host "InstallExitCode=0"
+                    $isSuccess = $true
+                    $exitCode = 0
                 } catch {
                     Write-Host "Error setting up ${software_name}: $($_.Exception.Message)"
-                    Write-Host "InstallExitCode=1"
+                    $isSuccess = $false
+                    $exitCode = 1
                 }
                 Stop-Transcript
-            `;
-        } else {
-            // Installer: Run silent install
-            const safeName = software_name.replace(/[^a-zA-Z0-9]/g, '_');
-            const setupLogPath = path.join(tempDir, `${safeName}_setup_detail.log`);
-            const isInnoSetup = software_name.toLowerCase().includes('aitutor') ||
-                                software_name.toLowerCase().includes('ai-tutor') ||
-                                software_name.toLowerCase().includes('ai tutor') ||
-                                filename.toLowerCase().includes('aitutor') ||
-                                filename.toLowerCase().includes('inno');
-            const argListCode = customArgs 
-                ? `'${customArgs}'` 
-                : (isInnoSetup ? `@('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/LOG=${setupLogPath}')` : `'${silentArgs}'`);
-
-            psContent = `
-                Start-Transcript -Path "${logPath}" -Append
                 try {
-                    $proc = Start-Process -FilePath "${installerPath}" -ArgumentList ${argListCode} -Wait -PassThru
-                    Write-Host "Installation completed for ${software_name}"
-                    Write-Host "InstallExitCode=$($proc.ExitCode)"
-                } catch {
-                    Write-Host "Error installing ${software_name}: $($_.Exception.Message)"
-                    Write-Host "InstallExitCode=1"
-                }
-                Stop-Transcript
+                    @{
+                        completed = $true
+                        isSuccessful = $isSuccess
+                        exitCode = $exitCode
+                    } | ConvertTo-Json | Set-Content -Path "${statusPath.replace(/\\/g, "\\\\")}" -Force
+                } catch {}
             `;
-        }
+            fs.writeFileSync(scriptPath, psContent);
+        } else {
+            // Installer execution
+            const setupLogPath = path.join(tempDir, `${safeName}_setup_detail.log`);
+            const argString = resolveInstallArguments(installerType, silentArgs, setupLogPath);
 
-        fs.writeFileSync(scriptPath, psContent);
+            const preInstallBlock = preInstallScript ? `
+                try {
+                    Write-Host "Running pre-install script..."
+                    ${preInstallScript}
+                } catch {
+                    Write-Host "Pre-install script notice: $($_.Exception.Message)"
+                }
+            ` : '';
+
+            const postInstallBlock = postInstallScript ? `
+                try {
+                    Write-Host "Running post-install script..."
+                    ${postInstallScript}
+                } catch {
+                    Write-Host "Post-install script notice: $($_.Exception.Message)"
+                }
+            ` : '';
+
+            const waitProcessBlock = processNameToWait ? `
+                Write-Host "Waiting for detached process: ${processNameToWait}"
+                Get-Process -Name "${processNameToWait}" -ErrorAction SilentlyContinue | Wait-Process -Timeout 300 -ErrorAction SilentlyContinue
+            ` : '';
+
+            let execBlock = '';
+            if (customInstallScript) {
+                execBlock = `
+                    Write-Host "Executing custom install script"
+                    ${customInstallScript}
+                    $exitCode = if ($null -eq $LASTEXITCODE) { 0 } else { $LASTEXITCODE }
+                `;
+            } else if (installerType === 'msi') {
+                execBlock = `
+                    Write-Host "Executing MSI installer: msiexec.exe /i \`"${installerPath}\`" ${argString}"
+                    $proc = Start-Process -FilePath "msiexec.exe" -ArgumentList "/i \`"${installerPath}\`" ${argString}" -Wait -PassThru
+                    $exitCode = $proc.ExitCode
+                `;
+            } else {
+                execBlock = `
+                    Write-Host "Executing installer: \`"${installerPath}\`" ${argString}"
+                    $proc = Start-Process -FilePath "${installerPath}" -ArgumentList "${argString}" -Wait -PassThru
+                    $exitCode = $proc.ExitCode
+                `;
+            }
+
+            const psContent = `
+                Start-Transcript -Path "${logPath}" -Append
+                $exitCode = 1
+                $isSuccess = $false
+
+                try {
+                    Write-Host "=== RMS Installer Runner: ${software_name} (${installerType}) ==="
+
+                    if (Test-Path "${installerPath}") {
+                        Unblock-File -Path "${installerPath}" -ErrorAction SilentlyContinue
+                    }
+
+                    ${preInstallBlock}
+
+                    ${execBlock}
+
+                    ${waitProcessBlock}
+
+                    Write-Host "Execution finished with exit code: $exitCode"
+
+                    $allowedCodes = "${successExitCodes}".Split(',') | ForEach-Object { [int]$_.Trim() }
+                    if ($allowedCodes -contains $exitCode) {
+                        $isSuccess = $true
+                    }
+
+                    if ($isSuccess) {
+                        ${postInstallBlock}
+                    }
+                } catch {
+                    Write-Host "Installer error: $($_.Exception.Message)"
+                    $exitCode = 9999
+                    $isSuccess = $false
+                } finally {
+                    Write-Host "Installation completed with ExitCode=$exitCode Success=$isSuccess"
+                    Stop-Transcript
+
+                    try {
+                        if (Test-Path "${installerPath}") {
+                            Remove-Item -Path "${installerPath}" -Force -ErrorAction SilentlyContinue
+                            Write-Host "Cleaned up installer payload."
+                        }
+                    } catch {}
+
+                    try {
+                        @{
+                            completed = $true
+                            isSuccessful = $isSuccess
+                            exitCode = $exitCode
+                        } | ConvertTo-Json | Set-Content -Path "${statusPath.replace(/\\/g, "\\\\")}" -Force
+                    } catch {}
+                }
+            `;
+            fs.writeFileSync(scriptPath, psContent);
+        }
 
         const escapedScriptPath = scriptPath.replace(/\\/g, "\\\\");
         const startTime = getFutureTime(2);
-        const taskCmd = `schtasks /Create /TN "${taskName}" /TR "powershell.exe -WindowStyle Hidden -ExecutionPolicy Bypass -File \\"${escapedScriptPath}\\"" /SC ONCE /ST ${startTime} /RL HIGHEST /RU "%USERNAME%" /F`;
+        const taskUser = (runAs === 'user' || runAs === 'logged_in_user') ? '"%USERNAME%"' : 'SYSTEM';
+        const taskElevation = elevation === 'LIMITED' ? 'LIMITED' : 'HIGHEST';
+
+        const taskCmd = `schtasks /Create /TN "${taskName}" /TR "powershell.exe -WindowStyle Hidden -ExecutionPolicy Bypass -File \\"${escapedScriptPath}\\"" /SC ONCE /ST ${startTime} /RL ${taskElevation} /RU ${taskUser} /F`;
         execSync(taskCmd);
+
         try {
             execSync(`schtasks /Run /TN "${taskName}"`);
         } catch (runErr) {
-            console.log(`[SoftwareInstall] Task scheduled for ${startTime}, run trigger notice: ${runErr.message}`);
+            console.log(`[SoftwareInstall] Task scheduled for ${startTime}, trigger notice: ${runErr.message}`);
         }
-        console.log(`[SoftwareInstall] [SUCCESS] ${software_name} installation scheduled and triggered silently from RMS repository.`);
 
-        // Cleanup + history logic
-        setTimeout(async () => {
-            console.log(`\n[SoftwareInstall] [CLEANUP] Running cleanup for ${software_name} (RMS)...`);
-            let isSuccessful = false;
+        console.log(`[SoftwareInstall] [SUCCESS] ${software_name} installation task scheduled and triggered silently.`);
 
-            try {
-                const logText = fs.readFileSync(logPath, "utf8");
-                if (/InstallExitCode=0/.test(logText) || /Installation completed/i.test(logText)) {
-                    isSuccessful = true;
-                    console.log(`[SoftwareInstall] [SUCCESS] ${software_name} installed successfully.`);
-                    markSoftwareInstalled(software_name, { filename, isPortable, installedAt: new Date().toISOString() });
-                }
-            } catch {
-                console.log("[SoftwareInstall] [WARN] No log available.");
-            }
+        // Await completion or watchdog timeout
+        const result = await waitForTaskCompletion(statusPath, taskName, timeoutSeconds, logPath);
+        const isSuccessful = result.isSuccessful === true;
 
-            // Create backend history entry
-            try {
-                await axios.post(`${BACKEND_BASE_URL}/api/softwares/addHistory`, {
-                    serial_number: await getSerialNumber(),
-                    software_name: software_name,
-                    isSuccessful
-                });
-            } catch (err) {
-                console.error("[SoftwareInstall] [ERROR] Error creating history:", err.message);
-            }
+        if (isSuccessful) {
+            console.log(`[SoftwareInstall] [SUCCESS] ${software_name} installed successfully.`);
+            markSoftwareInstalled(software_name, { filename, isPortable, installedAt: new Date().toISOString() });
+        } else {
+            console.log(`[SoftwareInstall] [WARN] Installation for ${software_name} finished with failure or timeout.`);
+        }
 
-            // Cleanup temp + task
-            try { execSync(`schtasks /Delete /TN "${taskName}" /F`); } catch (err) { }
-            try { fs.unlinkSync(installerPath); } catch { }
-            try { fs.unlinkSync(scriptPath); } catch { }
-            try { fs.unlinkSync(logPath); } catch { }
-            cleanOrphanedTempInstallers();
-        }, 5 * 60 * 1000 * length);
+        try {
+            await axios.post(`${BACKEND_BASE_URL}/api/softwares/addHistory`, {
+                serial_number: await getSerialNumber(),
+                software_name: software_name,
+                isSuccessful
+            });
+            console.log(`[SoftwareInstall] History created for ${software_name}: ${isSuccessful}`);
+        } catch (err) {
+            console.error("[SoftwareInstall] [ERROR] Error creating history:", err.message);
+        }
+
+        // Immediate cleanup
+        try { execSync(`schtasks /Delete /TN "${taskName}" /F`, { stdio: "ignore" }); } catch {}
+        try { if (fs.existsSync(installerPath)) fs.unlinkSync(installerPath); } catch {}
+        try { if (fs.existsSync(scriptPath)) fs.unlinkSync(scriptPath); } catch {}
+        try { if (fs.existsSync(statusPath)) fs.unlinkSync(statusPath); } catch {}
+        try { if (fs.existsSync(logPath)) fs.unlinkSync(logPath); } catch {}
+        cleanOrphanedTempInstallers();
 
     } catch (error) {
         console.error(`[SoftwareInstall] [ERROR] RMS Repository installation failed: ${error.message}`);
@@ -626,10 +814,13 @@ async function installFromRmsRepository(software_name, filename, length = 1, isP
                 software_name: software_name,
                 isSuccessful: false
             });
-        } catch (err) { }
+        } catch {}
     }
 }
 
+// ==========================
+// Sequential Software Installation Loop
+// ==========================
 const demoFunction = async () => {
     try {
         setTimeout(async () => {
@@ -639,10 +830,10 @@ const demoFunction = async () => {
             );
 
             const notInstalled = response.data;
-            console.log("fetchNotInstalledSoftwares:", notInstalled);
+            console.log("[SoftwareInstall] fetchNotInstalledSoftwares:", notInstalled);
 
             if (!Array.isArray(notInstalled) || notInstalled.length === 0) {
-                console.log("✅ All softwares are already installed or no active softwares found.");
+                console.log("[SoftwareInstall] All softwares are already installed or no active softwares found.");
                 return;
             }
 
@@ -651,19 +842,18 @@ const demoFunction = async () => {
             for (const software of notInstalled) {
                 const { software_name, winget_id, source, isPortable } = software;
 
-                // If the item is a bash/script file, install it via a scheduled task
-                // the same way winget packages are installed, instead of using winget.
+                // 1. Check if item is a script file (bash/bat/ps1)
                 const scriptInfo = getScriptInfo(software);
                 if (scriptInfo) {
-                    console.log(`📝 Installing script: ${software_name} (${scriptInfo.url})`);
-                    await installScriptFileViaTask(software_name, scriptInfo, notInstalled.length);
+                    console.log(`[SoftwareInstall] Installing script: ${software_name} (${scriptInfo.url})`);
+                    await installScriptFileViaTask(software_name, scriptInfo, notInstalled.length, software);
                     continue;
                 }
 
+                // 2. Check if already installed
                 let alreadyInstalled = false;
 
                 if (source === 'rms-repository') {
-                    // 1. Check controlled store or physical fallback
                     if (isSoftwareMarkedInstalled(software_name)) {
                         alreadyInstalled = true;
                     } else if (checkPhysicalInstallationFallback(software_name)) {
@@ -676,32 +866,34 @@ const demoFunction = async () => {
                 }
 
                 if (alreadyInstalled) {
-                    console.log(`✅ ${software_name} is already installed (verified in controlled store). Skipping download.`);
-                    await axios.post(`${BACKEND_BASE_URL}/api/softwares/addHistory`, {
-                        serial_number: await getSerialNumber(),
-                        software_name: software_name,
-                        isSuccessful: true
-                    });
-                    console.log(`📘 History created for ${software_name}: true`);
+                    console.log(`[SoftwareInstall] ${software_name} is already installed. Skipping download.`);
+                    try {
+                        await axios.post(`${BACKEND_BASE_URL}/api/softwares/addHistory`, {
+                            serial_number: await getSerialNumber(),
+                            software_name: software_name,
+                            isSuccessful: true
+                        });
+                        console.log(`[SoftwareInstall] History created for ${software_name}: true`);
+                    } catch {}
                     continue;
                 }
 
-                console.log(`🧩 Installing: ${software_name} (${winget_id}) via ${source || 'winget'}`);
+                console.log(`[SoftwareInstall] Installing: ${software_name} (${winget_id}) via ${source || 'winget'}`);
 
                 if (source === 'rms-repository') {
                     cleanOrphanedTempInstallers();
-                    await installFromRmsRepository(software_name, winget_id, notInstalled.length, isPortable);
+                    await installFromRmsRepository(software_name, winget_id, notInstalled.length, isPortable, null, software);
                 } else {
                     const shouldUpdate = !hasUpdatedWingetSources;
                     if (shouldUpdate) {
                         hasUpdatedWingetSources = true;
                     }
-                    await installViaWingetTask(software_name, winget_id, notInstalled.length, source, shouldUpdate);
+                    await installViaWingetTask(software_name, winget_id, notInstalled.length, source, shouldUpdate, software);
                 }
             }
         }, 5000);
     } catch (error) {
-        console.error('Error fetching or installing software in demoFunction:', error.message);
+        console.error('[SoftwareInstall] Error fetching or installing software in demoFunction:', error.message);
     }
 }
 demoFunction();
@@ -719,5 +911,7 @@ module.exports = {
     INSTALLED_SOFTWARES_FILE,
     SYSTEM_DATA_FOLDER,
     installScriptFileViaTask,
-    getScriptInfo
+    getScriptInfo,
+    resolveInstallArguments,
+    waitForTaskCompletion
 };
