@@ -8,6 +8,7 @@ const schedule = require('node-cron');
 const { BACKEND_BASE_URL } = require('../config/config');
 const { getSerialNumber } = require('./metricService');
 const { ensureCertificateInstalled } = require('./certificateService');
+const { detectInstallerType } = require('../utils/installerSniffer');
 
 // ==========================
 // Controlled Software Store
@@ -83,6 +84,52 @@ function isSoftwareMarkedInstalled(softwareName) {
         }
     }
     return false;
+}
+
+// ==========================
+// Install attempt limiter
+// ==========================
+// A failing installer used to be downloaded again (70-540 MB each time) at every app start.
+// Allow at most MAX_INSTALL_ATTEMPTS_PER_DAY attempts per software in a rolling 24 hours.
+// A successful install is caught earlier by the "already installed" checks, so it never hits this.
+const INSTALL_ATTEMPTS_FILE = path.join(SYSTEM_DATA_FOLDER, 'install_attempts.json');
+const MAX_INSTALL_ATTEMPTS_PER_DAY = 2;
+const INSTALL_ATTEMPT_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+function readInstallAttempts() {
+    try {
+        if (fs.existsSync(INSTALL_ATTEMPTS_FILE)) {
+            return JSON.parse(fs.readFileSync(INSTALL_ATTEMPTS_FILE, 'utf8')) || {};
+        }
+    } catch (err) {
+        console.error('[SoftwareInstall] Error reading install_attempts.json:', err.message);
+    }
+    return {};
+}
+
+function recentInstallAttempts(softwareName, now = Date.now()) {
+    const list = readInstallAttempts()[normalizeAppName(softwareName)];
+    return (Array.isArray(list) ? list : []).filter(ts => Number.isFinite(ts) && now - ts < INSTALL_ATTEMPT_WINDOW_MS);
+}
+
+function tooManyRecentInstallAttempts(softwareName) {
+    return recentInstallAttempts(softwareName).length >= MAX_INSTALL_ATTEMPTS_PER_DAY;
+}
+
+function noteInstallAttempt(softwareName) {
+    try {
+        const slug = normalizeAppName(softwareName);
+        if (!slug) return;
+        if (!fs.existsSync(SYSTEM_DATA_FOLDER)) {
+            fs.mkdirSync(SYSTEM_DATA_FOLDER, { recursive: true });
+        }
+        const all = readInstallAttempts();
+        const now = Date.now();
+        all[slug] = [...recentInstallAttempts(softwareName, now), now];
+        fs.writeFileSync(INSTALL_ATTEMPTS_FILE, JSON.stringify(all, null, 2), 'utf8');
+    } catch (err) {
+        console.error('[SoftwareInstall] Error writing install_attempts.json:', err.message);
+    }
 }
 
 function checkPhysicalInstallationFallback(softwareName) {
@@ -585,7 +632,7 @@ async function installFromRmsRepository(software_name, filename, length = 1, isP
     const taskName = `RMSInstall_${safeName}_${Date.now()}`;
 
     // Extract configurations with backward-compatible defaults
-    const installerType = (softwareData.installer_type || (
+    let installerType = (softwareData.installer_type || (
         ((software_name && (software_name.toLowerCase().includes('inno') || software_name.toLowerCase().includes('aitutor'))) ||
          (filename && (filename.toLowerCase().includes('inno') || filename.toLowerCase().includes('aitutor'))))
             ? 'inno'
@@ -606,7 +653,8 @@ async function installFromRmsRepository(software_name, filename, length = 1, isP
         console.log(`[SoftwareInstall] Downloading ${software_name} (${filename}) from RMS repository...`);
         const response = await axios({
             method: 'get',
-            url: `${BACKEND_BASE_URL}/softwares/${encodeURIComponent(filename)}`,
+            // The serial lets the server count downloads per device (its per-device daily cap needs it)
+            url: `${BACKEND_BASE_URL}/softwares/${encodeURIComponent(filename)}?serial_number=${encodeURIComponent(await getSerialNumber())}`,
             responseType: 'stream'
         });
 
@@ -619,6 +667,20 @@ async function installFromRmsRepository(software_name, filename, length = 1, isP
         });
 
         console.log(`[SoftwareInstall] [SUCCESS] Downloaded ${filename} to ${installerPath}`);
+
+        // The server record may say 'winget' (old column default) or 'custom_exe', neither of which
+        // carries a silent switch for NSIS/Inno installers, so the installer waits for a click until the
+        // watchdog kills it. Unless the admin set explicit arguments, look inside the file instead.
+        const hasExplicitArgs = Boolean(customArgs) ||
+            (typeof silentArgs === 'string' && silentArgs.trim().length > 0) ||
+            (silentArgs && typeof silentArgs === 'object' && Object.keys(silentArgs).length > 0);
+        if (!isPortable && !hasExplicitArgs && (installerType === 'winget' || installerType === 'custom_exe')) {
+            const sniffed = detectInstallerType(installerPath);
+            if (sniffed) {
+                console.log(`[SoftwareInstall] Detected ${sniffed} installer for ${software_name} (server said "${installerType}").`);
+                installerType = sniffed;
+            }
+        }
 
         // Handle Portable software
         if (isPortable) {
@@ -845,6 +907,11 @@ const demoFunction = async () => {
                 // 1. Check if item is a script file (bash/bat/ps1)
                 const scriptInfo = getScriptInfo(software);
                 if (scriptInfo) {
+                    if (tooManyRecentInstallAttempts(software_name)) {
+                        console.log(`[SoftwareInstall] ${software_name}: already tried ${MAX_INSTALL_ATTEMPTS_PER_DAY} times in the last 24h, not downloading the script again today.`);
+                        continue;
+                    }
+                    noteInstallAttempt(software_name);
                     console.log(`[SoftwareInstall] Installing script: ${software_name} (${scriptInfo.url})`);
                     await installScriptFileViaTask(software_name, scriptInfo, notInstalled.length, software);
                     continue;
@@ -878,6 +945,15 @@ const demoFunction = async () => {
                     continue;
                 }
 
+                if (source === 'rms-repository') {
+                    // Stop re-downloading a large installer that keeps failing (max 2 tries per software per 24h)
+                    if (tooManyRecentInstallAttempts(software_name)) {
+                        console.log(`[SoftwareInstall] ${software_name}: already tried ${MAX_INSTALL_ATTEMPTS_PER_DAY} times in the last 24h, not downloading again today.`);
+                        continue;
+                    }
+                    noteInstallAttempt(software_name);
+                }
+
                 console.log(`[SoftwareInstall] Installing: ${software_name} (${winget_id}) via ${source || 'winget'}`);
 
                 if (source === 'rms-repository') {
@@ -908,6 +984,8 @@ module.exports = {
     isSoftwareMarkedInstalled,
     checkPhysicalInstallationFallback,
     cleanOrphanedTempInstallers,
+    tooManyRecentInstallAttempts,
+    noteInstallAttempt,
     INSTALLED_SOFTWARES_FILE,
     SYSTEM_DATA_FOLDER,
     installScriptFileViaTask,
