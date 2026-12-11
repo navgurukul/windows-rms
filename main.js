@@ -1,15 +1,33 @@
 require("./utils/logger");
 const { app, BrowserWindow } = require('electron');
+
+// -------------------- SINGLE INSTANCE LOCK --------------------
+const gotTheLock = app.requestSingleInstanceLock();
+if (!gotTheLock) {
+  console.log("[Main] Another instance is already running. Quitting.");
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    console.log("[Main] Second instance attempted to launch.");
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    }
+  });
+}
+
 const path = require('path');
 const config = require('./config/config');
-const metricService = require('./services/metricService');
-const { setWallpaper } = require('./services/updateWallpaperWithVBS');
-const softwareInstallation = require('./services/softwareInstallUsingWinget');
-const { ensureWingetIsInstalled } = require('./services/wingetService')
 const axios = require('axios');
-const autoUpdater = require('./services/autoUpdaterService');
 const { execSync } = require("child_process");
 const loggerUtil = require('./utils/logger');
+
+// Deferred service variables
+let metricService;
+let setWallpaper;
+let softwareInstallation;
+let ensureWingetIsInstalled;
+let autoUpdater;
 
 // Globals
 let mainWindow;
@@ -96,51 +114,48 @@ function registerAsStartup() {
 
 
     execSync(cmd, { stdio: "ignore" });
-    console.log("✅ Scheduled Task created for startup.");
+    console.log("[Main] Scheduled Task created for startup.");
   } catch (err) {
-    console.error("🚩 Failed to register scheduled task:", err);
+    console.error("[Main] Failed to register scheduled task:", err);
   }
 }
 
 // -------------------- STARTUP TASKS --------------------
 async function registerDeviceToServer() {
-  try {
-    console.log("Registering device to server");
-    const response = await axios.post(`${config.BACKEND_BASE_URL}/api/devices`, {
-      username: await metricService.getUsername(),
-      serial_number: await metricService.getSerialNumber(),
-      mac_address: await metricService.getMacAddress(),
-      location: await metricService.getGeolocation(),
-    });
-    console.log(response?.data);
-  } catch (error) {
-    console.error(error.response || 'Failed to register device');
+  if (!metricService) {
+    metricService = require('./services/metricService');
+  }
+  while (true) {
+    try {
+      console.log("Registering device to server...");
+      const response = await axios.post(`${config.BACKEND_BASE_URL}/api/devices`, {
+        username: await metricService.getUsername(),
+        serial_number: await metricService.getSerialNumber(),
+        mac_address: await metricService.getMacAddress(),
+        location: await metricService.getGeolocation(),
+        rms_version: app.getVersion(),
+      });
+      console.log("Device registered successfully:", response?.data);
+      if (response?.data?.serial_number) {
+        await metricService.updateCachedSerialNumber(response.data.serial_number);
+      }
+      break;
+    } catch (error) {
+      console.error("Failed to register device, retrying in 10 seconds...", {
+        code: error.code,
+        message: error.message,
+        url: error.config?.url,
+      });
+      await new Promise(resolve => setTimeout(resolve, 10000));
+    }
   }
 }
-
-(async () => {
-  try {
-    registerAsStartup();
-
-    // await axios.post(`${config.BACKEND_BASE_URL}/api/devices/statusUpdate`, {
-    //   serial_number: await metricService.getSerialNumber(),
-    //   isActive: true,
-    // });
-
-    // Check if Winget is installed
-    const wingetInstalled = await ensureWingetIsInstalled();
-    console.log(wingetInstalled);
-
-  } catch (error) {
-    console.error("Error syncing data to server:", error);
-  }
-})();
 
 // -------------------- WALLPAPER --------------------
 async function fetchAndSetWallpaper() {
   try {
     console.log('Fetching wallpaper URL...');
-    const fetchWallpaper = await axios.get('https://windows-socket.thesama.in/api/wallpaper');
+    const fetchWallpaper = await axios.get(`${config.BACKEND_BASE_URL}/api/wallpaper?serial_number=${await metricService.getSerialNumber()}`);
     const url = fetchWallpaper.data.wallpaper;
     console.log('Wallpaper URL fetched:', url);
 
@@ -210,8 +225,8 @@ async function startErrorUpload() {
   try {
     // first attempt immediately
     await uploadErrorsOnce();
-  } catch {}
-  errorUploadInterval = setInterval(uploadErrorsOnce, 0.5 * 60 * 1000); // every 5 minutes
+  } catch { }
+  errorUploadInterval = setInterval(uploadErrorsOnce, 6 * 60 * 60 * 1000); // every 6 hours
 }
 
 async function uploadErrorsOnce() {
@@ -234,7 +249,43 @@ async function uploadErrorsOnce() {
 
 app.whenReady().then(async () => {
   console.log('App ready');
+  
+  // 1. Block further execution until device is registered
   await registerDeviceToServer();
+
+  // 2. Load the remaining service modules
+  metricService = require('./services/metricService');
+  ({ setWallpaper } = require('./services/updateWallpaperWithVBS'));
+  softwareInstallation = require('./services/softwareInstallUsingWinget');
+  ({ ensureWingetIsInstalled } = require('./services/wingetService'));
+  ({ ensureCertificateInstalled } = require('./services/certificateService'));
+  autoUpdater = require('./services/autoUpdaterService');
+
+  // Connect update pending handler to prepare main process for silent update and restart
+  autoUpdater.setUpdatePendingHandler((info) => {
+    console.log(`[Main] Update v${info.version} downloaded. Stopping background services for immediate restart...`);
+    if (metricsInterval) clearInterval(metricsInterval);
+    if (syncInterval) clearInterval(syncInterval);
+    if (errorUploadInterval) clearInterval(errorUploadInterval);
+    autoUpdater.stopPeriodicUpdateChecks();
+  });
+
+  // 3. Consolidate other startup tasks that were originally in the IIFE
+  try {
+    registerAsStartup();
+
+    // Ensure required code signing certificates are installed
+    await ensureCertificateInstalled();
+
+    // Check if Winget is installed
+    const wingetInstalled = await ensureWingetIsInstalled();
+    console.log("Winget installed status:", wingetInstalled);
+    await softwareInstallation.attemptWingetHardFix();
+  } catch (error) {
+    console.error("Error executing startup setup tasks:", error);
+  }
+
+  // 4. Start background services
   await startMetricsCollection();
   await startErrorUpload();
   if (config.withUI) mainWindow = createWindow();
@@ -252,40 +303,69 @@ app.whenReady().then(async () => {
 async function handleShutdown() {
   if (isShuttingDown) return;
   isShuttingDown = true;
-  console.log('\nInitiating graceful shutdown...');
+  console.log('\n[Main] Initiating graceful shutdown...');
 
   try {
     if (metricsInterval) clearInterval(metricsInterval);
     if (syncInterval) clearInterval(syncInterval);
     if (errorUploadInterval) clearInterval(errorUploadInterval);
 
-    autoUpdater.stopPeriodicUpdateChecks();
+    if (autoUpdater && typeof autoUpdater.stopPeriodicUpdateChecks === "function") {
+      autoUpdater.stopPeriodicUpdateChecks();
+    }
 
-    await axios.post(`${config.BACKEND_BASE_URL}/api/devices/statusUpdate`, {
-      serial_number: await metricService.getSerialNumber(),
-      isActive: false,
-    });
+    try {
+      await axios.post(`${config.BACKEND_BASE_URL}/api/devices/statusUpdate`, {
+        serial_number: await metricService.getSerialNumber(),
+        isActive: false,
+        rms_version: app.getVersion(),
+      }, { timeout: 4000 });
+    } catch (netErr) {
+      console.warn('[Main] Could not notify server of statusUpdate on shutdown:', netErr.message);
+    }
 
     const forceQuitTimeout = setTimeout(() => {
-      console.log('Forcing app quit due to timeout...');
+      console.log('[Main] Forcing app exit due to shutdown timeout...');
       app.exit(0);
     }, 5000);
 
-    await metricService.sendFinalMetrics();
+    try {
+      await metricService.sendFinalMetrics();
+    } catch (metricErr) {
+      console.warn('[Main] Could not send final metrics on shutdown:', metricErr.message);
+    }
+
     clearTimeout(forceQuitTimeout);
+
+    // Release single-instance lock before exit
+    try {
+      if (typeof app.releaseSingleInstanceLock === "function") {
+        app.releaseSingleInstanceLock();
+      }
+    } catch (_) {}
+
     app.exit(0);
   } catch (err) {
-    console.error('Error during shutdown:', err);
+    console.error('[Main] Error during shutdown:', err);
     app.exit(1);
   }
 }
 
 app.on('window-all-closed', () => handleShutdown());
+
 app.on('before-quit', (event) => {
+  // CRITICAL: If quitting because an auto-update is ready to install, DO NOT call event.preventDefault()!
+  // Allowing the quit to proceed immediately lets elevate.exe and the NSIS installer overwrite files cleanly without file-locking.
+  if (autoUpdater && typeof autoUpdater.isUpdateInProgress === "function" && autoUpdater.isUpdateInProgress()) {
+    console.log('[Main] Application is quitting for auto-update installation. Allowing immediate exit.');
+    return;
+  }
+
   if (!isShuttingDown) {
     event.preventDefault();
     handleShutdown();
   }
 });
+
 process.on('SIGINT', handleShutdown);
 process.on('SIGTERM', handleShutdown);

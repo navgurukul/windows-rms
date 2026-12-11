@@ -4,14 +4,17 @@ const fs = require('fs').promises;
 const path = require('path');
 const axios = require('axios');
 const { exec } = require('child_process');
+const crypto = require('crypto');
 const { promisify } = require('util');
 const execAsync = promisify(exec);
 const { BACKEND_BULK_URL: BACKEND_BULK_URL_CONFIG, BACKEND_SINGLE_URL: BACKEND_SINGLE_URL_CONFIG, BACKEND_BASE_URL } = require('../config/config');
+const net = require('net');
 
 // New file paths - in C drive hidden folder with cryptic name
 const APP_DATA_FOLDER = path.join('C:', 'System.ServiceData');
 const DAILY_JSON_FILE = path.join(APP_DATA_FOLDER, 'daily.json');
 const HISTORY_JSON_FILE = path.join(APP_DATA_FOLDER, 'history.json');
+const DEVICE_INFO_FILE = path.join(APP_DATA_FOLDER, 'device_info.json');
 
 // Backend API endpoints
 const BACKEND_BULK_URL = BACKEND_BULK_URL_CONFIG /*|| 'https://windows-socket.thesama.in/api/tracking/bulk-sync';*/
@@ -23,6 +26,11 @@ const systemId = os.hostname() || 'UNKNOWN-SYSTEM';
 let totalActiveTime = 0; // Tracks values 1-5 for display in daily.json
 let lastSyncTime = 0;
 let backendTotalTime = 0; // Internal variable to track increments of 5 for the backend
+
+// Geolocation cache
+let cachedGeolocation = null;
+let geolocationCacheTime = 0;
+const GEOLOCATION_CACHE_TTL = 6 * 60 * 60 * 1000; // 6 hours
 
 // Make folder hidden in Windows
 async function makeDirectoryHidden() {
@@ -52,7 +60,7 @@ async function initializeFiles() {
     await ensureDirectoryExists();
 
     // Set totalActiveTime to 1 (always start fresh)
-    totalActiveTime = 1;
+    totalActiveTime = 0;
 
     // Ensure history.json exists
     try {
@@ -132,7 +140,7 @@ async function checkDateChange() {
               serial_number: dailyData.serial_number,
               username: dailyData.username,
               // Use the actual accumulated time, not just 5
-              total_time: dailyData.active_time,
+              total_time: Math.min(dailyData.active_time || 0, 1440),
               last_updated: dailyData.last_updated || new Date().toISOString(),
               latitude: dailyData.latitude,
               longitude: dailyData.longitude,
@@ -152,7 +160,7 @@ async function checkDateChange() {
           }
 
           // Reset tracking variables for the new day
-          totalActiveTime = 1;
+          totalActiveTime = 0;
           backendTotalTime = 0;
           const newDailyData = await collectCurrentMetrics();
           await fs.writeFile(DAILY_JSON_FILE, JSON.stringify(newDailyData, null, 2));
@@ -179,7 +187,7 @@ async function checkDateChange() {
       console.error('Error checking date change:', error);
 
       // If we can't read the file, create a new one for today
-      totalActiveTime = 1;
+      totalActiveTime = 0;
       backendTotalTime = 0;
       const newDailyData = await collectCurrentMetrics();
       await fs.writeFile(DAILY_JSON_FILE, JSON.stringify(newDailyData, null, 2));
@@ -257,7 +265,7 @@ async function updateMetrics() {
     await checkDateChange();
 
     // Increment active time by 1 minute
-    totalActiveTime += 1;
+    if (totalActiveTime < 1440) totalActiveTime += 1;
 
     // Check if we've reached a 5-minute interval
     if (totalActiveTime >= 5) {
@@ -269,7 +277,7 @@ async function updateMetrics() {
       if (syncSuccess) {
         // Only reset if sync was successful
         console.log('Sync successful, resetting counter to 1');
-        totalActiveTime = 1;
+        totalActiveTime = 0;
         // Increment backend total only on successful sync
         backendTotalTime += 5;
       } else {
@@ -317,7 +325,7 @@ async function syncData() {
     }
 
     // Then try to sync today's data
-    const singleSuccess = await syncSingleData();
+    const singleSuccess = totalActiveTime >= 5 ? await syncSingleData() : false;
     if (singleSuccess) {
       console.log('Single sync successful');
       lastSyncTime = Date.now();
@@ -332,6 +340,38 @@ async function syncData() {
     console.error('Error in syncData:', error);
     return false;
   }
+}
+
+// Helper to verify device registration on server, with automatic MAC-address self-healing if serial was updated
+async function verifyOrSelfHealDeviceRegistration(currentSerial) {
+  let serialToUse = currentSerial;
+  try {
+    const deviceExists = await axios.get(`${BACKEND_BASE_URL}/api/devices/serial/${encodeURIComponent(serialToUse)}`);
+    if (deviceExists.status === 200) {
+      return { registered: true, serialNumber: serialToUse };
+    }
+  } catch (err) {
+    if (err.response?.status === 404) {
+      console.warn(`[RMS] Serial ${serialToUse} not found on server (404). Attempting self-healing via MAC address...`);
+      try {
+        const mac = await getMacAddress();
+        if (mac && mac !== 'Unknown') {
+          const macRes = await axios.get(`${BACKEND_BASE_URL}/api/devices/mac/${encodeURIComponent(mac)}`);
+          if (macRes.status === 200 && macRes.data?.serial_number) {
+            const updatedSerial = macRes.data.serial_number;
+            console.log(`[RMS] Self-healing succeeded: Server has updated serial: ${updatedSerial}`);
+            await updateCachedSerialNumber(updatedSerial);
+            return { registered: true, serialNumber: updatedSerial };
+          }
+        }
+      } catch (macErr) {
+        console.warn('[RMS] MAC address self-healing check failed:', macErr.message);
+      }
+    } else {
+      console.warn('[RMS] Error checking device registration:', err.message);
+    }
+  }
+  return { registered: false, serialNumber: serialToUse };
 }
 
 // Sync single day's data
@@ -355,14 +395,18 @@ async function syncSingleData() {
       last_updated: new Date().toISOString()
     };
 
-    // Delay for 2 seconds before sending to single API so that device is registered
-    const deviceExists = await axios.get(`${BACKEND_BASE_URL}/api/devices/serial/${dailyData.serial_number}`);
-    if (deviceExists.status === 200) {
-      console.log('Device is registered, sending data');
-    } else {
+    // Verify device registration with self-healing fallback to MAC
+    const registration = await verifyOrSelfHealDeviceRegistration(dailyData.serial_number);
+    if (!registration.registered) {
       console.log('Device is not registered, skipping data');
       return false;
     }
+    if (registration.serialNumber !== dailyData.serial_number) {
+      dailyData.serial_number = registration.serialNumber;
+      syncPayload.serial_number = registration.serialNumber;
+    }
+    console.log('Device is registered, sending data');
+
     await new Promise(resolve => setTimeout(resolve, 2000));
     const response = await axios.post(BACKEND_SINGLE_URL, syncPayload);
 
@@ -388,14 +432,20 @@ async function syncBulkData(historyData) {
       records: historyData.records
     };
 
-    // Delay for 2 seconds before sending to bulk API so that device is registered
-    const deviceExists = await axios.get(`${BACKEND_BASE_URL}/api/devices/serial/${await getSerialNumber()}`);
-    if (deviceExists.status === 200) {
-      console.log('Device is registered, sending data');
-    } else {
+    // Verify device registration with self-healing fallback to MAC
+    const currentSerial = await getSerialNumber();
+    const registration = await verifyOrSelfHealDeviceRegistration(currentSerial);
+    if (!registration.registered) {
       console.log('Device is not registered, skipping data');
       return false;
     }
+    if (registration.serialNumber !== currentSerial) {
+      for (const rec of payload.records) {
+        rec.serial_number = registration.serialNumber;
+      }
+    }
+    console.log('Device is registered, sending data');
+
     const response = await axios.post(BACKEND_BULK_URL, payload);
 
     if (response.status === 200) {
@@ -432,39 +482,6 @@ async function getMacAddress() {
     return 'Unknown';
   }
 }
-
-// async function ensureWmiHealthy() {
-//   try {
-//     console.log('Checking WMI service health...');
-
-//     // 1. Check service status
-//     const { stdout: status } = await execAsync(
-//       'powershell -Command "(Get-Service winmgmt).Status"',
-//       { timeout: 5000 }
-//     );
-//     if (!status.toLowerCase().includes('running')) {
-//       console.warn('WMI service not running — starting...');
-//       await execAsync('powershell -Command "Start-Service winmgmt"', { timeout: 8000 });
-//     }
-
-//     // 2. Verify repository
-//     const { stdout: verify } = await execAsync(
-//       'powershell -Command "winmgmt /verifyrepository"',
-//       { timeout: 8000 }
-//     );
-
-//     if (verify.includes('inconsistent') || verify.includes('corrupt')) {
-//       console.warn('WMI repository inconsistent — attempting salvage...');
-//       await execAsync('powershell -Command "winmgmt /salvagerepository"', { timeout: 15000 });
-//     }
-
-//     console.log('WMI health check complete. Healthy.');
-//     return true;
-//   } catch (err) {
-//     console.error('WMI health check failed:', err.message);
-//     return false;
-//   }
-// }
 
 async function ensureWmiHealthy() {
   try {
@@ -521,40 +538,196 @@ async function ensureWmiHealthy() {
 }
 
 async function getSerialNumber() {
+  const INVALID_SERIALS = new Set([
+    'to be filled by o.e.m.', 'default string', 'none', 'n/a',
+    'not specified', 'system serial number', '', 'unknown',
+    '0', '00000000', 'ffffffff'
+  ]);
+
+  function isValidSerial(s) {
+    if (!s) return false;
+    const lower = s.trim().toLowerCase();
+    return !INVALID_SERIALS.has(lower) && lower.length >= 4;
+  }
+
   try {
-    // First ensure WMI is working
+    // 1. Return cached value if valid
+    try {
+      const infoData = await fs.readFile(DEVICE_INFO_FILE, 'utf8');
+      const info = JSON.parse(infoData);
+      if (info && info.serialNumber && info.serialNumber !== 'Unknown' && isValidSerial(info.serialNumber)) {
+        return info.serialNumber;
+      }
+    } catch (e) {
+      // Ignore if file doesn't exist
+    }
+
+    // 1b. Check if AFE config exists (mutual reconciliation when AFE was installed first)
+    try {
+      const afeConfigPath = path.join(process.env.APPDATA || '', 'OfflineLearningApp', 'config.json');
+      const afeDevConfigPath = path.join(process.cwd(), '..', 'AFE', 'apps', 'dev-data', 'config.json');
+      let targetAfePath = null;
+      try {
+        await fs.access(afeConfigPath);
+        targetAfePath = afeConfigPath;
+      } catch (_) {
+        try {
+          await fs.access(afeDevConfigPath);
+          targetAfePath = afeDevConfigPath;
+        } catch (_) {}
+      }
+
+      if (targetAfePath) {
+        const afeData = await fs.readFile(targetAfePath, 'utf8');
+        const afeConfig = JSON.parse(afeData);
+        if (afeConfig && afeConfig.customSerialNumber && isValidSerial(afeConfig.customSerialNumber)) {
+          console.log(`[Serial] Found verified serial from AFE config: ${afeConfig.customSerialNumber}`);
+          return afeConfig.customSerialNumber;
+        }
+      }
+    } catch (afeErr) {
+      // Ignore
+    }
+
+    let detectedSerial = null;
+
+    // 2. WMI via PowerShell (existing approach + CIM fallback)
     await ensureWmiHealthy();
 
-    // Try multiple WMI classes
-    const attempts = [
+    const wmiCmds = [
       'Get-WmiObject -Class Win32_BIOS | Select-Object -ExpandProperty SerialNumber',
       'Get-WmiObject -Class Win32_BaseBoard | Select-Object -ExpandProperty SerialNumber',
       'Get-WmiObject -Class Win32_SystemEnclosure | Select-Object -ExpandProperty SerialNumber',
+      'Get-CimInstance -ClassName Win32_BIOS | Select-Object -ExpandProperty SerialNumber',
+      'Get-CimInstance -ClassName Win32_BaseBoard | Select-Object -ExpandProperty SerialNumber',
     ];
 
-    for (const cmd of attempts) {
+    for (const cmd of wmiCmds) {
       try {
-        const { stdout } = await execAsync(`powershell -command "${cmd}"`, { timeout: 5000 });
-        const serial = stdout.trim();
-
-        if (
-          serial &&
-          serial !== 'To be filled by O.E.M.' &&
-          serial !== 'Default string' &&
-          serial.toLowerCase() !== 'none'
-        ) {
-          return serial;
+        const { stdout } = await execAsync(`powershell -command "${cmd}"`, { timeout: 6000 });
+        if (isValidSerial(stdout.trim())) {
+          detectedSerial = stdout.trim();
+          console.log(`[Serial] Found via WMI/CIM: ${detectedSerial}`);
+          break;
         }
       } catch (error) {
-        console.log(`WMI query failed (${cmd.split('|')[0].trim()}):`, error.message);
+        console.log(`[Serial] WMI cmd failed (${cmd.split('|')[0].trim()}):`, error.message);
       }
     }
 
-    console.warn('All WMI serial number queries failed — returning "Unknown".');
-    return 'Unknown';
+    // 3. WMIC CLI (different code path, often works when PS WMI fails)
+    if (!detectedSerial) {
+      try {
+        const { stdout } = await execAsync('wmic bios get serialnumber /value', { timeout: 6000 });
+        const match = stdout.match(/SerialNumber=(.+)/i);
+        if (match && isValidSerial(match[1].trim())) {
+          detectedSerial = match[1].trim();
+          console.log(`[Serial] Found via WMIC CLI: ${detectedSerial}`);
+        }
+      } catch (e) {
+        console.log('[Serial] WMIC CLI failed:', e.message);
+      }
+    }
+
+    // 4. Registry BIOS (kernel-populated, bypasses WMI entirely)
+    if (!detectedSerial) {
+      const regKeys = [
+        'HKLM\\HARDWARE\\DESCRIPTION\\System\\BIOS /v SystemSerialNumber',
+        'HKLM\\HARDWARE\\DESCRIPTION\\System\\BIOS /v BaseBoardSerialNumber',
+      ];
+      for (const regKey of regKeys) {
+        try {
+          const { stdout } = await execAsync(`reg query "${regKey}"`, { timeout: 5000 });
+          const match = stdout.match(/REG_SZ\s+(.+)/i);
+          if (match && isValidSerial(match[1].trim())) {
+            detectedSerial = match[1].trim();
+            console.log(`[Serial] Found via Registry: ${detectedSerial}`);
+            break;
+          }
+        } catch (e) {
+          console.log('[Serial] Registry query failed:', e.message);
+        }
+      }
+    }
+
+    // 5. Windows Product ID (tied to OS install, stable across reboots)
+    if (!detectedSerial) {
+      try {
+        const { stdout } = await execAsync(
+          'reg query "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion" /v ProductId',
+          { timeout: 5000 }
+        );
+        const match = stdout.match(/ProductId\s+REG_SZ\s+(.+)/i);
+        if (match && isValidSerial(match[1].trim())) {
+          detectedSerial = `WIN-${match[1].trim()}`;
+          console.log(`[Serial] Found via Windows ProductId: ${detectedSerial}`);
+        }
+      } catch (e) {
+        console.log('[Serial] ProductId query failed:', e.message);
+      }
+    }
+
+    // 6. Hardware fingerprint: short hash of MAC + CPU + Disk IDs
+    if (!detectedSerial) {
+      try {
+        const parts = [];
+
+        const mac = await getMacAddress();
+        if (mac && mac !== 'Unknown') parts.push(mac);
+
+        try {
+          const { stdout } = await execAsync(
+            'powershell -command "Get-WmiObject -Class Win32_Processor | Select-Object -First 1 -ExpandProperty ProcessorId"',
+            { timeout: 5000 }
+          );
+          if (stdout.trim().length > 4) parts.push(stdout.trim());
+        } catch (e) {}
+
+        try {
+          const { stdout } = await execAsync('wmic diskdrive get serialnumber /value', { timeout: 5000 });
+          const diskMatch = stdout.match(/SerialNumber=(.+)/i);
+          if (diskMatch && diskMatch[1].trim().length > 4) parts.push(diskMatch[1].trim());
+        } catch (e) {}
+
+        if (parts.length >= 2) {
+          const hash = crypto.createHash('sha256').update(parts.join('|')).digest('hex').slice(0, 8).toUpperCase();
+          detectedSerial = `FP-${hash}`;
+          console.log(`[Serial] Generated fingerprint (${parts.length} sources): ${detectedSerial}`);
+        }
+      } catch (e) {
+        console.log('[Serial] Hardware fingerprint failed:', e.message);
+      }
+    }
+
+    // 7. FINAL FALLBACK: Generate and persist a short UUID — NEVER return 'Unknown'
+    if (!detectedSerial) {
+      const uuid = crypto.randomUUID().replace(/-/g, '').slice(0, 8).toUpperCase();
+      detectedSerial = `NG-${uuid}`;
+      console.warn(`[Serial] All hardware methods failed. Generated ID: ${detectedSerial}`);
+    }
+
+    // Cache the result (always — so it persists across reboots)
+    try {
+      await ensureDirectoryExists();
+      await fs.writeFile(DEVICE_INFO_FILE, JSON.stringify({
+        serialNumber: detectedSerial,
+        firstDetected: new Date().toISOString(),
+        method: detectedSerial.startsWith('FP-') ? 'fingerprint'
+              : detectedSerial.startsWith('WIN-') ? 'windows-product-id'
+              : detectedSerial.startsWith('NG-') ? 'generated-uuid'
+              : 'hardware'
+      }, null, 2));
+      console.log(`[Serial] Cached: ${detectedSerial}`);
+    } catch (e) {
+      console.error('[Serial] Failed to cache:', e);
+    }
+
+    return detectedSerial;
   } catch (error) {
-    console.error('Critical error in serial number detection:', error);
-    return 'Unknown';
+    console.error('[Serial] Critical error:', error);
+    // Even in catastrophic failure, return something unique
+    const fallback = crypto.randomUUID().replace(/-/g, '').slice(0, 8).toUpperCase();
+    return `NG-${fallback}`;
   }
 }
 
@@ -609,18 +782,48 @@ async function getUsername() {
   }
 }
 
+// async function checkConnectivity() {
+//   try {
+//     await axios.get('https://www.google.com', { timeout: 5000 });
+//     return true;
+//   } catch (error) {
+//     console.error('Internet connectivity check failed:', error.message);
+//     return false;
+//   }
+// }
+
 async function checkConnectivity() {
-  try {
-    await axios.get('https://www.google.com', { timeout: 5000 });
-    return true;
-  } catch (error) {
-    console.error('Internet connectivity check failed:', error.message);
-    return false;
-  }
+  return new Promise((resolve) => {
+    const socket = new net.Socket();
+
+    socket.setTimeout(5000);
+    socket.on('connect', () => {
+      socket.destroy();
+      resolve(true);
+    });
+
+    socket.on('timeout', () => {
+      socket.destroy();
+      resolve(false);
+    });
+
+    socket.on('error', () => {
+      resolve(false);
+    });
+
+    // Connect to Cloudflare DNS (very reliable)
+    socket.connect(53, '1.1.1.1');
+  });
 }
 
 async function getGeolocation() {
   try {
+    // Return cached value if valid
+    const now = Date.now();
+    if (cachedGeolocation && (now - geolocationCacheTime < GEOLOCATION_CACHE_TTL)) {
+      return cachedGeolocation;
+    }
+
     // Check internet connectivity
     const isConnected = await checkConnectivity();
     if (!isConnected) {
@@ -640,11 +843,14 @@ async function getGeolocation() {
         const [latitude, longitude] = response.data.loc.split(',').map(coord => parseFloat(coord));
         const locationName = `${response.data.city}, ${response.data.region}, ${response.data.country}`;
 
-        return {
+        cachedGeolocation = {
           latitude,
           longitude,
           location_name: locationName
         };
+        geolocationCacheTime = Date.now();
+
+        return cachedGeolocation;
       }
     } catch (ipinfoError) {
       console.error('IP geolocation failed:', ipinfoError.message);
@@ -654,11 +860,14 @@ async function getGeolocation() {
         const fallbackResponse = await axios.get('https://ipapi.co/json/');
 
         if (fallbackResponse.data && fallbackResponse.data.latitude) {
-          return {
+          cachedGeolocation = {
             latitude: fallbackResponse.data.latitude,
             longitude: fallbackResponse.data.longitude,
             location_name: `${fallbackResponse.data.city}, ${fallbackResponse.data.state}, ${fallbackResponse.data.country_name}`
           };
+          geolocationCacheTime = Date.now();
+
+          return cachedGeolocation;
         }
       } catch (fallbackError) {
         console.error('Fallback geolocation failed:', fallbackError.message);
@@ -673,7 +882,7 @@ async function getGeolocation() {
     };
 
   } catch (error) {
-    console.error('Critical error in geolocation function:', error);
+    console.error('Critical error in geolocation function:', error.message);
     return {
       latitude: null,
       longitude: null,
@@ -756,11 +965,73 @@ async function sendFinalMetrics() {
   }
 }
 
+async function updateCachedSerialNumber(newSerial) {
+  try {
+    const currentSerial = await getSerialNumber();
+    if (currentSerial !== newSerial) {
+      console.log(`[Serial] Updating cached serial number from ${currentSerial} to ${newSerial}`);
+      await ensureDirectoryExists();
+      let info = {};
+      try {
+        const infoData = await fs.readFile(DEVICE_INFO_FILE, 'utf8');
+        info = JSON.parse(infoData);
+      } catch (e) {}
+      
+      info.serialNumber = newSerial;
+      info.lastUpdated = new Date().toISOString();
+      info.updateMethod = 'server-sync';
+      
+      await fs.writeFile(DEVICE_INFO_FILE, JSON.stringify(info, null, 2));
+
+      // Also update daily.json if it exists to ensure the sync uses the correct serial number
+      try {
+        await fs.access(DAILY_JSON_FILE);
+        const dailyDataStr = await fs.readFile(DAILY_JSON_FILE, 'utf8');
+        const dailyData = JSON.parse(dailyDataStr);
+        if (dailyData.serial_number !== newSerial) {
+          dailyData.serial_number = newSerial;
+          dailyData.last_updated = new Date().toISOString();
+          await fs.writeFile(DAILY_JSON_FILE, JSON.stringify(dailyData, null, 2));
+          console.log('[Serial] Updated serial number in daily.json');
+        }
+      } catch (err) {
+        // daily.json might not exist yet, which is fine
+      }
+
+      // Also update history.json if it exists and contains records
+      try {
+        await fs.access(HISTORY_JSON_FILE);
+        const historyDataStr = await fs.readFile(HISTORY_JSON_FILE, 'utf8');
+        const historyData = JSON.parse(historyDataStr);
+        if (historyData.records && Array.isArray(historyData.records)) {
+          let updated = false;
+          for (const record of historyData.records) {
+            if (record.serial_number !== newSerial) {
+              record.serial_number = newSerial;
+              updated = true;
+            }
+          }
+          if (updated) {
+            await fs.writeFile(HISTORY_JSON_FILE, JSON.stringify(historyData, null, 2));
+            console.log('[Serial] Updated serial numbers in history.json');
+          }
+        }
+      } catch (err) {
+        // history.json might not exist yet, which is fine
+      }
+    }
+  } catch (error) {
+    console.error('[Serial] Failed to update cached serial number:', error);
+  }
+}
+
 module.exports = {
   initializeFiles,
   updateMetrics,
   syncData,
   sendFinalMetrics,
+  updateCachedSerialNumber,
+  verifyOrSelfHealDeviceRegistration,
   systemId,
   getSerialNumber,
   getMacAddress,
