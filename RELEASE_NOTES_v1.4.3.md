@@ -1,11 +1,11 @@
 # Release Notes - Sama System Admin v1.4.3
 
 ## Highlights
-Patch and reliability release fixing the `silentArgs` crash on `rms-repository` installers, introducing universal silent installer configuration support, and improving elevated auto-update relaunches and daily telemetry sync.
+Patch and reliability release fixing the `silentArgs` crash on `rms-repository` installers, introducing universal silent installer configuration support, and improving elevated auto-update relaunches and daily telemetry sync. 
  
 ## What Changed
 
-### Software Deployment & Universal Silent Installer
+### Software Deployment & Universal Silent Installer 
 - **Fixed `silentArgs` Regression:** Resolved the `silentArgs is not defined` error when executing non-portable installers from `rms-repository`.
 - **Configurable Installer Execution:** Added support for `nsis`, `inno`, `msi`, `custom_exe`, and `portable` packages with server-driven `silent_args` (`raw_override`, switches, parameters), `run_as` (`system` or logged-in `user`), `elevation` (`highest` or `limited`), `success_exit_codes`, and pre/post/custom PowerShell hooks.
 - **Deterministic Completion & Timeouts:** Replaced fixed 5-minute sleep timers with JSON status-file polling (`waitForTaskCompletion`), configurable `timeout_seconds` watchdogs, and immediate temp/scheduled-task cleanup.
