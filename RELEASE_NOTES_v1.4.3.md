@@ -2,7 +2,7 @@
 
 ## Highlights
 Patch and reliability release fixing the `silentArgs` crash on `rms-repository` installers, introducing universal silent installer configuration support, and improving elevated auto-update relaunches and daily telemetry sync.
-
+ 
 ## What Changed
 
 ### Software Deployment & Universal Silent Installer
