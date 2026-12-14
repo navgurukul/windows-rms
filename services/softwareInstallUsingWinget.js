@@ -129,7 +129,7 @@ function checkPhysicalInstallationFallback(softwareName) {
         // Generic check for standard apps
         const genericPaths = [
             `C:\\Program Files\\${softwareName}`,
-            `C:\\Program Files\\${softwareName.replace(/\\s+/g, '')}`,
+            `C:\\Program Files\\${softwareName.replace(/\s+/g, '')}`,
             path.join(process.env.PUBLIC || 'C:\\Users\\Public', 'Desktop', `${softwareName}.lnk`)
         ];
         for (const gp of genericPaths) {
@@ -181,7 +181,7 @@ async function isSoftwareInstalled(wingetId, softwareName) {
         if (output.includes("No installed package found matching input criteria.")) {
             return false;
         }
-        return true;
+        return false;
     } catch (err) {
         return false;
     }
@@ -551,20 +551,25 @@ schedule.schedule("0 5 * * *", async () => {
 });
 
 async function attemptWingetHardFix() {
+    console.log("[SoftwareInstall] Checking Winget sources...");
+
+    try {
+        const listOut = execSync(`powershell.exe -Command "winget source list"`, { encoding: "utf-8", timeout: 15000 });
+        if (/\bwinget\b/i.test(listOut)) {
+            console.log("[SoftwareInstall] Winget source is healthy. Skipping reset.");
+            return;
+        }
+    } catch {
+        // Winget source list failed; fall through to reset
+    }
+
     console.log("[SoftwareInstall] Attempting Winget hard fix...");
 
     try {
-        execSync(`powershell.exe -Command "winget source reset --force"`, { stdio: "ignore" });
+        execSync(`powershell.exe -Command "winget source reset --force"`, { stdio: "ignore", timeout: 30000 });
         console.log("[SoftwareInstall] Winget source reset completed.");
     } catch {
         console.log("[SoftwareInstall] Winget reset failed or not needed. Continuing normally...");
-    }
-
-    try {
-        execSync(`powershell.exe -Command "winget source add msstore"`, { stdio: "ignore" });
-        console.log("[SoftwareInstall] Ensured msstore source exists.");
-    } catch {
-        console.log("[SoftwareInstall] Could not add msstore source. Continuing...");
     }
 
     console.log("[SoftwareInstall] Startup continues normally.");
@@ -607,22 +612,28 @@ async function installFromRmsRepository(software_name, filename, length = 1, isP
         const response = await axios({
             method: 'get',
             url: `${BACKEND_BASE_URL}/softwares/${encodeURIComponent(filename)}`,
-            responseType: 'stream'
+            responseType: 'stream',
+            timeout: 60000
         });
 
         const writer = fs.createWriteStream(installerPath);
-        response.data.pipe(writer);
-
         await new Promise((resolve, reject) => {
+            const onError = (err) => {
+                response.data.destroy();
+                writer.destroy();
+                reject(err);
+            };
+            response.data.on('error', onError);
+            writer.on('error', onError);
             writer.on('finish', resolve);
-            writer.on('error', reject);
+            response.data.pipe(writer);
         });
 
         console.log(`[SoftwareInstall] [SUCCESS] Downloaded ${filename} to ${installerPath}`);
 
         // Handle Portable software
         if (isPortable) {
-            const destFolder = `C:\\Program Files\\${software_name.replace(/\\s+/g, '')}`;
+            const destFolder = `C:\\Program Files\\${software_name.replace(/\s+/g, '')}`;
             const psContent = `
                 Start-Transcript -Path "${logPath}" -Append
                 try {
@@ -838,67 +849,72 @@ const demoFunction = async () => {
             }
 
             let hasUpdatedWingetSources = false;
+            let nextIndex = 0;
 
-            for (const software of notInstalled) {
-                const { software_name, winget_id, source, isPortable } = software;
+            const worker = async () => {
+                while (nextIndex < notInstalled.length) {
+                    const software = notInstalled[nextIndex++];
+                    const { software_name, winget_id, source, isPortable } = software;
+                    const scriptInfo = getScriptInfo(software);
 
-                // 1. Check if item is a script file (bash/bat/ps1)
-                const scriptInfo = getScriptInfo(software);
-                if (scriptInfo) {
-                    console.log(`[SoftwareInstall] Installing script: ${software_name} (${scriptInfo.url})`);
-                    await installScriptFileViaTask(software_name, scriptInfo, notInstalled.length, software);
-                    continue;
-                }
+                    // 1. Check if already installed (covers rms-repository, script, and winget)
+                    let alreadyInstalled = false;
 
-                // 2. Check if already installed
-                let alreadyInstalled = false;
-
-                if (source === 'rms-repository') {
-                    if (isSoftwareMarkedInstalled(software_name)) {
-                        alreadyInstalled = true;
-                    } else if (checkPhysicalInstallationFallback(software_name)) {
-                        alreadyInstalled = true;
+                    if (source === 'rms-repository' || scriptInfo) {
+                        if (isSoftwareMarkedInstalled(software_name) || checkPhysicalInstallationFallback(software_name)) {
+                            alreadyInstalled = true;
+                        }
+                    } else {
+                        if (await isSoftwareInstalled(winget_id, software_name)) {
+                            alreadyInstalled = true;
+                        }
                     }
-                } else {
-                    if (await isSoftwareInstalled(winget_id, software_name)) {
-                        alreadyInstalled = true;
+
+                    if (alreadyInstalled) {
+                        console.log(`[SoftwareInstall] ${software_name} is already installed. Skipping download.`);
+                        try {
+                            await axios.post(`${BACKEND_BASE_URL}/api/softwares/addHistory`, {
+                                serial_number: await getSerialNumber(),
+                                software_name: software_name,
+                                isSuccessful: true
+                            });
+                            console.log(`[SoftwareInstall] History created for ${software_name}: true`);
+                        } catch {}
+                        continue;
+                    }
+
+                    // 2. Check if item is a script file (bash/bat/ps1)
+                    if (scriptInfo) {
+                        console.log(`[SoftwareInstall] Installing script: ${software_name} (${scriptInfo.url})`);
+                        await installScriptFileViaTask(software_name, scriptInfo, notInstalled.length, software);
+                        continue;
+                    }
+
+                    console.log(`[SoftwareInstall] Installing: ${software_name} (${winget_id}) via ${source || 'winget'}`);
+
+                    if (source === 'rms-repository') {
+                        cleanOrphanedTempInstallers();
+                        await installFromRmsRepository(software_name, winget_id, notInstalled.length, isPortable, null, software);
+                    } else {
+                        const shouldUpdate = !hasUpdatedWingetSources;
+                        if (shouldUpdate) {
+                            hasUpdatedWingetSources = true;
+                        }
+                        await installViaWingetTask(software_name, winget_id, notInstalled.length, source, shouldUpdate, software);
                     }
                 }
+            };
 
-                if (alreadyInstalled) {
-                    console.log(`[SoftwareInstall] ${software_name} is already installed. Skipping download.`);
-                    try {
-                        await axios.post(`${BACKEND_BASE_URL}/api/softwares/addHistory`, {
-                            serial_number: await getSerialNumber(),
-                            software_name: software_name,
-                            isSuccessful: true
-                        });
-                        console.log(`[SoftwareInstall] History created for ${software_name}: true`);
-                    } catch {}
-                    continue;
-                }
-
-                console.log(`[SoftwareInstall] Installing: ${software_name} (${winget_id}) via ${source || 'winget'}`);
-
-                if (source === 'rms-repository') {
-                    cleanOrphanedTempInstallers();
-                    await installFromRmsRepository(software_name, winget_id, notInstalled.length, isPortable, null, software);
-                } else {
-                    const shouldUpdate = !hasUpdatedWingetSources;
-                    if (shouldUpdate) {
-                        hasUpdatedWingetSources = true;
-                    }
-                    await installViaWingetTask(software_name, winget_id, notInstalled.length, source, shouldUpdate, software);
-                }
-            }
+            const concurrency = Math.min(3, notInstalled.length);
+            await Promise.all(Array.from({ length: concurrency }, worker));
         }, 5000);
     } catch (error) {
         console.error('[SoftwareInstall] Error fetching or installing software in demoFunction:', error.message);
     }
 }
-demoFunction();
 
 module.exports = {
+    startSoftwareInstallation: demoFunction,
     installViaWingetTask,
     attemptWingetHardFix,
     installFromRmsRepository,

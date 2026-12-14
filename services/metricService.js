@@ -23,9 +23,10 @@ const BACKEND_SINGLE_URL = BACKEND_SINGLE_URL_CONFIG /*|| 'https://windows-socke
 // Initialize variables
 const sessionStartTime = Date.now();
 const systemId = os.hostname() || 'UNKNOWN-SYSTEM';
-let totalActiveTime = 0; // Tracks values 1-5 for display in daily.json
+let totalActiveTime = 0; // Tracks accumulated unsynced active minutes
 let lastSyncTime = 0;
-let backendTotalTime = 0; // Internal variable to track increments of 5 for the backend
+let backendTotalTime = 0; // Total active minutes synced to backend in this session
+let isUpdatingMetrics = false;
 
 // Geolocation cache
 let cachedGeolocation = null;
@@ -184,7 +185,9 @@ async function checkDateChange() {
         }
       }
     } catch (error) {
-      console.error('Error checking date change:', error);
+      if (error.code !== 'ENOENT') {
+        console.error('Error checking date change:', error);
+      }
 
       // If we can't read the file, create a new one for today
       totalActiveTime = 0;
@@ -260,6 +263,8 @@ async function collectCurrentMetrics() {
 
 // Update metrics (called every minute) - with sync-dependent reset
 async function updateMetrics() {
+  if (isUpdatingMetrics) return false;
+  isUpdatingMetrics = true;
   try {
     // Check for date change first
     await checkDateChange();
@@ -270,16 +275,17 @@ async function updateMetrics() {
     // Check if we've reached a 5-minute interval
     if (totalActiveTime >= 5) {
       console.log('Reached 5-minute milestone, attempting to sync with backend');
+      const minutesToSync = Math.min(totalActiveTime, 1440);
 
       // Try to sync with backend
-      const syncSuccess = await syncData();
+      const syncSuccess = await syncData(minutesToSync);
 
       if (syncSuccess) {
         // Only reset if sync was successful
-        console.log('Sync successful, resetting counter to 1');
+        console.log('Sync successful, resetting counter to 0');
         totalActiveTime = 0;
-        // Increment backend total only on successful sync
-        backendTotalTime += 5;
+        // Increment backend total by the actual minutes synced
+        backendTotalTime += minutesToSync;
       } else {
         console.log('Sync failed, continuing to increment timer');
         // Don't reset the counter, continue accumulating
@@ -297,11 +303,13 @@ async function updateMetrics() {
   } catch (error) {
     console.error('Error updating metrics:', error);
     return false;
+  } finally {
+    isUpdatingMetrics = false;
   }
 }
 
 // Sync data with backend (handles both single and bulk sync)
-async function syncData() {
+async function syncData(minutesToSync = null) {
   try {
     const isConnected = await checkConnectivity();
     if (!isConnected) {
@@ -325,12 +333,13 @@ async function syncData() {
     }
 
     // Then try to sync today's data
-    const singleSuccess = totalActiveTime >= 5 ? await syncSingleData() : false;
+    const effectiveMinutes = minutesToSync !== null ? minutesToSync : totalActiveTime;
+    const singleSuccess = effectiveMinutes >= 5 ? await syncSingleData(Math.min(effectiveMinutes, 1440)) : false;
     if (singleSuccess) {
       console.log('Single sync successful');
       lastSyncTime = Date.now();
       syncSuccessful = true;
-    } else {
+    } else if (effectiveMinutes >= 5) {
       console.log('Single sync failed or skipped');
     }
 
@@ -369,25 +378,26 @@ async function verifyOrSelfHealDeviceRegistration(currentSerial) {
       }
     } else {
       console.warn('[RMS] Error checking device registration:', err.message);
+      return { registered: false, networkError: true, serialNumber: serialToUse };
     }
   }
-  return { registered: false, serialNumber: serialToUse };
+  return { registered: false, networkError: false, serialNumber: serialToUse };
 }
 
 // Sync single day's data
-async function syncSingleData() {
+async function syncSingleData(minutesToSync = 5) {
   try {
     // Read daily data
     const data = await fs.readFile(DAILY_JSON_FILE, 'utf8');
     let dailyData = JSON.parse(data);
 
-    // Create a payload that always sends 5 minutes to the backend
+    // Send the actual accumulated active minutes (minimum 5)
     const syncPayload = {
       username: dailyData.username,
       system_id: dailyData.system_id,
       mac_address: dailyData.mac_address,
       serial_number: dailyData.serial_number,
-      active_time: 5, // Always send exactly 5 minutes
+      active_time: minutesToSync,
       latitude: dailyData.latitude,
       longitude: dailyData.longitude,
       location_name: dailyData.location_name,
@@ -398,7 +408,9 @@ async function syncSingleData() {
     // Verify device registration with self-healing fallback to MAC
     const registration = await verifyOrSelfHealDeviceRegistration(dailyData.serial_number);
     if (!registration.registered) {
-      console.log('Device is not registered, skipping data');
+      console.log(registration.networkError
+        ? 'Could not verify registration due to network error, skipping sync'
+        : 'Device is not registered, skipping data');
       return false;
     }
     if (registration.serialNumber !== dailyData.serial_number) {
@@ -827,6 +839,7 @@ async function getGeolocation() {
     // Check internet connectivity
     const isConnected = await checkConnectivity();
     if (!isConnected) {
+      if (cachedGeolocation) return cachedGeolocation;
       return {
         latitude: null,
         longitude: null,

@@ -58,15 +58,21 @@ async function downloadCertificate(filename = DEFAULT_CERT_FILE) {
     const response = await axios({
         method: "get",
         url: url,
-        responseType: "stream"
+        responseType: "stream",
+        timeout: 30000
     });
 
     const writer = fs.createWriteStream(certFilePath);
-    response.data.pipe(writer);
-
     await new Promise((resolve, reject) => {
+        const onError = (err) => {
+            response.data.destroy();
+            writer.destroy();
+            reject(err);
+        };
+        response.data.on("error", onError);
+        writer.on("error", onError);
         writer.on("finish", resolve);
-        writer.on("error", reject);
+        response.data.pipe(writer);
     });
 
     console.log(`✅ Certificate downloaded to ${certFilePath}`);
@@ -139,9 +145,11 @@ async function ensureCertificateInstalled(certFileName = DEFAULT_CERT_FILE, subj
         if (installed && isCertificateInstalled(subjectPattern)) {
             console.log(`🎉 Certificate [${subjectPattern}] registered successfully into Trusted Root Store.`);
             return true;
-        } else {
+        } else if (installed) {
             console.log(`ℹ️ Certificate installation initiated. Will be verified on next sync.`);
             return true;
+        } else {
+            return false;
         }
     } catch (error) {
         console.error(`❌ Error in ensureCertificateInstalled: ${error.message}`);

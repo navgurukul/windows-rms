@@ -1,11 +1,20 @@
 require("./utils/logger");
 const { app, BrowserWindow } = require('electron');
+const { execSync } = require("child_process");
 
 // -------------------- SINGLE INSTANCE LOCK --------------------
-const gotTheLock = app.requestSingleInstanceLock();
+let gotTheLock = app.requestSingleInstanceLock();
+if (!gotTheLock && process.argv.includes('--updated')) {
+  console.log("[Main] Updated instance taking over from previous instance...");
+  try {
+    execSync(`powershell.exe -NoProfile -Command "Get-Process -Name 'SamaSystemAdmin' -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne ${process.pid} } | Stop-Process -Force"`, { stdio: "ignore", timeout: 5000 });
+  } catch {}
+  gotTheLock = app.requestSingleInstanceLock();
+}
 if (!gotTheLock) {
   console.log("[Main] Another instance is already running. Quitting.");
-  app.quit();
+  app.exit(0);
+  process.exit(0);
 } else {
   app.on("second-instance", () => {
     console.log("[Main] Second instance attempted to launch.");
@@ -19,7 +28,6 @@ if (!gotTheLock) {
 const path = require('path');
 const config = require('./config/config');
 const axios = require('axios');
-const { execSync } = require("child_process");
 const loggerUtil = require('./utils/logger');
 
 // Deferred service variables
@@ -27,6 +35,7 @@ let metricService;
 let setWallpaper;
 let softwareInstallation;
 let ensureWingetIsInstalled;
+let ensureCertificateInstalled;
 let autoUpdater;
 
 // Globals
@@ -284,6 +293,9 @@ app.whenReady().then(async () => {
   } catch (error) {
     console.error("Error executing startup setup tasks:", error);
   }
+
+  // Start software installation only after cert and Winget setup finish
+  softwareInstallation.startSoftwareInstallation();
 
   // 4. Start background services
   await startMetricsCollection();

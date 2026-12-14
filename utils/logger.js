@@ -6,7 +6,9 @@ const util = require("util");
 const LOG_DIR = path.join("C:", "System.ServiceData", "logs");
 if (!fs.existsSync(LOG_DIR)) fs.mkdirSync(LOG_DIR, { recursive: true });
 
-const LOG_FILE = path.join(LOG_DIR, `${new Date().toISOString().slice(0, 10)}.log`);
+function getLogFile() {
+    return path.join(LOG_DIR, `${new Date().toISOString().slice(0, 10)}.log`);
+}
 const MAX_LOG_SIZE = 5 * 1024 * 1024; // 5MB
 const RETENTION_DAYS = 7; // keep max 7 days on client
 
@@ -64,12 +66,13 @@ function format(level, args) {
 
 function writeToFile(line) {
     try {
-        const stats = fs.existsSync(LOG_FILE) ? fs.statSync(LOG_FILE) : { size: 0 };
+        const logFile = getLogFile();
+        const stats = fs.existsSync(logFile) ? fs.statSync(logFile) : { size: 0 };
         if (stats.size > MAX_LOG_SIZE) {
-            const rotated = LOG_FILE.replace(".log", `-${Date.now()}.log`);
-            fs.renameSync(LOG_FILE, rotated);
+            const rotated = logFile.replace(".log", `-${Date.now()}.log`);
+            fs.renameSync(logFile, rotated);
         }
-        fs.appendFileSync(LOG_FILE, line + "\n");
+        fs.appendFileSync(logFile, line + "\n");
     } catch (err) {
         // fallback if file writing fails
         process.stderr.write("[LOGGER ERROR] " + err.message + "\n");
@@ -108,7 +111,7 @@ module.exports = {
     warn: (...args) => centralLogger("warn", ...args),
     error: (...args) => centralLogger("error", ...args),
     debug: (...args) => centralLogger("debug", ...args),
-    getLogFile: () => LOG_FILE,
+    getLogFile,
     drainErrorQueue: () => {
         const copy = errorQueue.slice();
         errorQueue.length = 0;

@@ -1,6 +1,7 @@
 require("../utils/logger");
 const { autoUpdater } = require('electron-updater');
 const { app } = require('electron');
+const { spawn } = require('child_process');
 const log = require('electron-log');
 
 // Configure electron-log to track auto-updater events in file
@@ -27,6 +28,7 @@ let updateCheckInterval = null;
 let retryTimeout = null;
 let isUpdating = false;
 let updatePendingHandler = null;
+let lastLoggedProgressBucket = -1;
 
 /**
  * Register a listener to notify main.js when an update is downloaded and ready to install.
@@ -89,9 +91,12 @@ function initializeUpdateEvents() {
     }
   });
 
-  // Download progress
+  // Download progress (log every 10% to avoid spamming the log file)
   autoUpdater.on('download-progress', (progressObj) => {
     const percent = Math.round(progressObj.percent || 0);
+    const bucket = Math.floor(percent / 10) * 10;
+    if (bucket === lastLoggedProgressBucket && percent < 100) return;
+    lastLoggedProgressBucket = bucket;
     const speed = progressObj.bytesPerSecond ? `${Math.round(progressObj.bytesPerSecond / 1024)} KB/s` : '';
     console.log(`[AutoUpdater] Download progress: ${percent}% ${speed ? `(${speed})` : ''}`);
   });
@@ -138,10 +143,22 @@ function initializeUpdateEvents() {
           console.warn('[AutoUpdater] Warning releasing single-instance lock:', lockErr.message);
         }
 
-        // CRITICAL: Call quitAndInstall with:
-        // - isSilent = true: Passes /S to the NSIS installer (completely silent, no user prompts)
-        // - isForceRunAfter = true: Forces NSIS to relaunch SamaSystemAdmin after installation finishes
-        autoUpdater.quitAndInstall(true, true);
+        // Relaunch from the current elevated token after the silent NSIS installer exits,
+        // avoiding NSIS --force-run's de-elevated ShellExecAsUser launch.
+        let elevatedRelaunchScheduled = false;
+        try {
+          const escapedExe = process.execPath.replace(/'/g, "''");
+          const relaunchCmd = `Start-Sleep -Seconds 5; while (Get-Process -Name 'Sama-System-Admin-Setup*' -ErrorAction SilentlyContinue) { Start-Sleep -Seconds 2 }; Start-Sleep -Seconds 2; Start-Process -FilePath '${escapedExe}' -ArgumentList '--updated'`;
+          spawn('powershell.exe', ['-WindowStyle', 'Hidden', '-NoProfile', '-Command', relaunchCmd], {
+            detached: true,
+            stdio: 'ignore'
+          }).unref();
+          elevatedRelaunchScheduled = true;
+        } catch (relaunchErr) {
+          console.warn('[AutoUpdater] Elevated relaunch helper failed, falling back to NSIS force-run:', relaunchErr.message);
+        }
+
+        autoUpdater.quitAndInstall(true, !elevatedRelaunchScheduled);
       } catch (installErr) {
         console.error('[AutoUpdater] Critical error executing quitAndInstall:', installErr);
         isUpdating = false;
